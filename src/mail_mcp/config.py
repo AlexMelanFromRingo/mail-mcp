@@ -73,6 +73,7 @@ class Account:
     aliases: tuple[str, ...] = ()
     display_name: str | None = None
     signature: str | None = None
+    read_only: bool = False  # только чтение: send_email / save_draft / mark_emails запрещены
 
 
 @dataclass(frozen=True)
@@ -143,6 +144,9 @@ def _parse_account(name: str, raw: dict[str, Any]) -> Account:
     aliases = raw.get("aliases", [])
     if not isinstance(aliases, list) or not all(isinstance(a, str) for a in aliases):
         raise ConfigError(f"{where}: `aliases` — список строк")
+    read_only = raw.get("read_only", False)
+    if not isinstance(read_only, bool):
+        raise ConfigError(f"{where}: `read_only` — true или false")
 
     return Account(
         name=name,
@@ -162,6 +166,7 @@ def _parse_account(name: str, raw: dict[str, Any]) -> Account:
         aliases=tuple(aliases),
         display_name=raw.get("display_name"),
         signature=raw.get("signature"),
+        read_only=read_only,
     )
 
 
@@ -220,6 +225,7 @@ provider = "gmail"            # gmail | microsoft | yandex | mailru | custom
 auth = "oauth"                # oauth | password (пароль приложения)
 display_name = "Имя Фамилия"
 aliases = ["основная", "личная", "personal"]
+# read_only = true            # запретить отправку, черновики и пометки с этого ящика
 
 [accounts.student]
 email = "you@student.university.edu"

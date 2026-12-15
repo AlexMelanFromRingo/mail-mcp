@@ -23,7 +23,7 @@ classifiers = [
 dependencies = [
     "google-auth-oauthlib>=1.2",
     "imapclient>=3.0",
-    "mcp>=1.12",
+    "mcp>=2.3,<3",
     "msal>=1.31",
 ]
 

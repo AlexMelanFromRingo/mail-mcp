@@ -18,7 +18,7 @@ from pathlib import Path
 from typing import Any, Literal
 
 from .config import Account, Config, config_dir
-from .errors import AuthError, ConfigError
+from .errors import AuthError, ConfigError, MailError
 
 GOOGLE_SCOPES = ["https://mail.google.com/"]  # единственный scope, который даёт IMAP/SMTP
 MICROSOFT_SCOPES = [
@@ -110,7 +110,7 @@ def get_auth(account: Account, config: Config) -> AuthInfo:
 
 
 def _google_access_token(account: Account, data: dict[str, Any]) -> str:
-    from google.auth.exceptions import RefreshError
+    from google.auth.exceptions import RefreshError, TransportError
     from google.auth.transport.requests import Request
     from google.oauth2.credentials import Credentials
 
@@ -125,6 +125,10 @@ def _google_access_token(account: Account, data: dict[str, Any]) -> str:
                 account,
                 "Google отклонил refresh-токен (отозван, сменён пароль, или OAuth-приложение "
                 f"в статусе Testing — тогда токен живёт 7 дней). Детали: {e}",
+            ) from e
+        except TransportError as e:
+            raise MailError(
+                f"{account.name}: не удалось связаться с Google для обновления токена (нет сети?): {e}"
             ) from e
         data["google"] = json.loads(creds.to_json())
         save_secret(account, data)
@@ -151,7 +155,13 @@ def _microsoft_access_token(account: Account, config: Config, data: dict[str, An
         cache.deserialize(data["microsoft"])
         app = _microsoft_app(config, cache)
         accounts = app.get_accounts(username=account.email) or app.get_accounts()
-        result = app.acquire_token_silent(MICROSOFT_SCOPES, account=accounts[0]) if accounts else None
+        try:
+            result = app.acquire_token_silent(MICROSOFT_SCOPES, account=accounts[0]) if accounts else None
+        except Exception as e:  # MSAL пробрасывает сетевые ошибки requests как есть
+            raise MailError(
+                f"{account.name}: не удалось связаться с Microsoft для обновления токена (нет сети?): "
+                f"{type(e).__name__}: {e}"
+            ) from e
         if not result or "access_token" not in result:
             detail = (result or {}).get("error_description", "токен не найден в кэше")
             raise _not_logged_in(account, f"Microsoft не выдал токен: {detail}")

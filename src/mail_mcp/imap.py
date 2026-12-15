@@ -16,7 +16,7 @@ from imapclient import IMAPClient
 from imapclient.imapclient import ALL, ARCHIVE, DRAFTS, FLAGGED, JUNK, SEEN, SENT, TRASH
 from imapclient.exceptions import IMAPClientError, LoginError
 
-from .compose import parse_headers, summarize_headers
+from .compose import format_received, parse_headers, summarize_headers
 from .config import Account, Config
 from .credentials import get_auth
 from .errors import AuthError, MailError
@@ -39,7 +39,7 @@ FOLDER_ALIASES: dict[str, bytes] = {
 _FLAG_NAMES = {SENT: "sent", DRAFTS: "drafts", TRASH: "trash", JUNK: "spam", ALL: "all",
                ARCHIVE: "archive", FLAGGED: "starred", IMPORTANT: "important"}
 
-_HEADER_FIELDS = "BODY.PEEK[HEADER.FIELDS (FROM TO CC SUBJECT DATE)]"
+_HEADER_FIELDS = "BODY.PEEK[HEADER.FIELDS (FROM TO CC SUBJECT)]"
 
 
 def _login_hint(account: Account, error: Exception) -> str:
@@ -148,7 +148,11 @@ def build_criteria(
 
 
 def search(client: IMAPClient, folder: str, criteria: list[Any], limit: int) -> tuple[list[int], int]:
-    """UID'ы подходящих писем, новые первыми, плюс общее число совпадений."""
+    """UID'ы подходящих писем, новые первыми, плюс общее число совпадений.
+
+    Окно выбирается по UID (он растёт с поступлением письма в папку и не зависит от отправителя),
+    окончательный порядок задаёт INTERNALDATE в fetch_summaries.
+    """
     select(client, folder)
     needs_utf8 = any(isinstance(c, str) and not c.isascii() for c in criteria)
     uids = client.search(criteria, charset="UTF-8" if needs_utf8 else None)
@@ -159,7 +163,9 @@ def search(client: IMAPClient, folder: str, criteria: list[Any], limit: int) -> 
 def fetch_summaries(client: IMAPClient, uids: list[int]) -> list[dict[str, Any]]:
     if not uids:
         return []
-    data = client.fetch(uids, ["FLAGS", "RFC822.SIZE", _HEADER_FIELDS])
+    # INTERNALDATE ставит сервер при получении — в отличие от заголовка Date, его не подделать,
+    # и по нему же работают фильтры SINCE/BEFORE
+    data = client.fetch(uids, ["FLAGS", "RFC822.SIZE", "INTERNALDATE", _HEADER_FIELDS])
     result = []
     for uid in uids:
         item = data.get(uid)
@@ -170,25 +176,28 @@ def fetch_summaries(client: IMAPClient, uids: list[int]) -> list[dict[str, Any]]
         result.append(
             {
                 "uid": uid,
+                "date": format_received(item.get(b"INTERNALDATE")),
                 **summarize_headers(parse_headers(raw or b"")),
                 "unread": SEEN.lower() not in flags,
                 "starred": FLAGGED.lower() in flags,
                 "size_kb": round(item.get(b"RFC822.SIZE", 0) / 1024, 1),
             }
         )
+    result.sort(key=lambda m: (m["date"] or "", m["uid"]), reverse=True)
     return result
 
 
-def fetch_raw(client: IMAPClient, folder: str, uid: int) -> bytes:
+def fetch_raw(client: IMAPClient, folder: str, uid: int) -> tuple[bytes, datetime | None]:
+    """Письмо целиком и его INTERNALDATE."""
     # readonly (EXAMINE) + BODY.PEEK: чтение письма Claude'ом не помечает его прочитанным
     select(client, folder)
-    item = client.fetch([uid], ["BODY.PEEK[]"]).get(uid)
+    item = client.fetch([uid], ["BODY.PEEK[]", "INTERNALDATE"]).get(uid)
     if not item or b"BODY[]" not in item:
         raise MailError(
             f"Письма с UID {uid} нет в папке {folder!r}. UID действителен только для того аккаунта "
             "и той папки, из которых он получен."
         )
-    return item[b"BODY[]"]
+    return item[b"BODY[]"], item.get(b"INTERNALDATE")
 
 
 def set_flags(

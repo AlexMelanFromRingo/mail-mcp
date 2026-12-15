@@ -41,6 +41,31 @@ def _login(server: smtplib.SMTP, auth: AuthInfo) -> None:
         server.auth("XOAUTH2", _xoauth2(auth), initial_response_ok=True)
 
 
+def _text(value: bytes | str) -> str:
+    return value.decode(errors="replace") if isinstance(value, bytes) else str(value)
+
+
+_SMTP_AUTH_DISABLED = (
+    "В Microsoft 365 отправка по SMTP AUTH выключается для тенанта или ящика "
+    "(SmtpClientAuthenticationDisabled) — в вузовских тенантах это почти правило; чтение по IMAP "
+    "при этом работает. Включить может только администратор: Set-CASMailbox -Identity <адрес> "
+    "-SmtpClientAuthenticationDisabled $false. До тех пор: save_draft и отправка из Outlook вручную."
+)
+
+
+def _auth_failed(account: Account, error: smtplib.SMTPAuthenticationError) -> AuthError:
+    raw = _text(error.smtp_error)
+    where = f"{account.name}: SMTP {account.smtp_host}:{account.smtp_port} отклонил вход: {raw}."
+    if "5.7.139" in raw or "SmtpClientAuthentication" in raw:
+        return AuthError(f"{where} {_SMTP_AUTH_DISABLED}")
+    if account.provider == "microsoft":
+        return AuthError(
+            f"{where} Возможные причины: устарел токен (mail-mcp login {account.name}) или "
+            f"SMTP AUTH выключен. {_SMTP_AUTH_DISABLED}"
+        )
+    return AuthError(f"{where} Обнови: mail-mcp login {account.name}")
+
+
 def _envelope_recipients(msg: EmailMessage) -> list[str]:
     return [
         address.addr_spec
@@ -59,12 +84,12 @@ def send(account: Account, config: Config, msg: EmailMessage) -> dict[str, str]:
             _login(server, auth)
             refused = server.send_message(msg, to_addrs=_envelope_recipients(msg))
     except smtplib.SMTPAuthenticationError as e:
-        raise AuthError(f"{where} отклонил вход: {e.smtp_error!r}. Обнови: mail-mcp login {account.name}") from e
+        raise _auth_failed(account, e) from e
     except smtplib.SMTPRecipientsRefused as e:
         raise MailError(f"{where}: сервер отклонил всех получателей: {e.recipients}") from e
     except (smtplib.SMTPException, OSError) as e:
         raise MailError(f"{where}: {type(e).__name__}: {e}") from e
-    return {addr: f"{code} {reason!r}" for addr, (code, reason) in refused.items()}
+    return {addr: f"{code} {_text(reason)}" for addr, (code, reason) in refused.items()}
 
 
 def check_login(account: Account, config: Config) -> None:
@@ -73,6 +98,6 @@ def check_login(account: Account, config: Config) -> None:
         with _open(account) as server:
             _login(server, auth)
     except smtplib.SMTPAuthenticationError as e:
-        raise AuthError(f"{account.name}: SMTP отклонил вход: {e.smtp_error!r}") from e
+        raise _auth_failed(account, e) from e
     except (smtplib.SMTPException, OSError) as e:
         raise MailError(f"{account.name}: SMTP {account.smtp_host}:{account.smtp_port}: {e}") from e

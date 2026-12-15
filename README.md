@@ -25,9 +25,9 @@ and lets Claude pick one by name or alias, or search every one of them at once.
 | Tool | What it does |
 |---|---|
 | `list_accounts` | Shows your mailboxes, their aliases, sign-in status and the default one |
-| `search_emails` | Searches one mailbox or `"all"` of them in parallel, newest first. Gmail accounts accept Gmail syntax: `from:dean has:attachment newer_than:7d` |
-| `read_email` | Returns the text of a message (HTML converted) and its attachment list. The message stays unread |
-| `send_email` | Sends a new message or a threaded reply: with `reply_to_uid`, the recipient, `Re:` subject, quote and your signature are filled in |
+| `search_emails` | Searches one mailbox or `"all"` of them in parallel, newest first by the time the server received them (a sender can forge the `Date` header). Gmail accounts accept Gmail syntax: `from:dean has:attachment newer_than:7d` |
+| `read_email` | Returns the message as you would see it: HTML turned into text, hidden text removed, body marked as untrusted. Lists attachments. The message stays unread |
+| `send_email` | Sends a new message or a threaded reply: with `reply_to_uid`, the recipient, `Re:` subject, quote and your signature are filled in. Says `partially_sent` if some recipients were refused |
 | `save_draft` | Same as `send_email`, but puts the message into Drafts so you can send it yourself |
 | `mark_emails` | Marks messages read or unread, starred or unstarred |
 | `list_folders` | Lists folders and labels, with sent, drafts, spam and trash marked |
@@ -121,6 +121,12 @@ the redirect to `localhost` reaches WSL.
 5. Run `uv run mail-mcp login <account>` and enter the code at <https://microsoft.com/devicelogin>.
 
 Many university tenants require admin consent for third-party apps.
+
+**Sending can be blocked even when reading works.** `SMTP.Send` relies on SMTP AUTH, which is often
+disabled for the whole tenant or the mailbox (`SmtpClientAuthenticationDisabled`), at universities
+almost always. Only an administrator can turn it on:
+`Set-CASMailbox -Identity <address> -SmtpClientAuthenticationDisabled $false`.
+Until then, use `save_draft` and send from Outlook yourself.
 </details>
 
 <details>
@@ -167,6 +173,28 @@ sequenceDiagram
   and the others still return results.
 - **A UID belongs to an account and a folder.** Claude passes both back when it reads or answers a message.
 
+## Security model
+
+Mail is written by strangers, and an agent that reads it can be talked into things by a message
+(indirect prompt injection). mail-mcp cannot rule that out, but it narrows the attack down:
+
+- **Claude reads what you would see.** It gets the HTML version of a message, the one your mail client
+  shows, rather than a plain-text part nobody looks at. Text you would not see is removed: `display:none`,
+  zero-size or transparent text, white on white, clipped blocks, zero-width characters.
+  `hidden_text_removed_chars` tells how much was cut; hidden text is a common sign of phishing.
+- **Mail is marked as untrusted.** The body sits between markers with a random suffix that a message
+  cannot forge, and the server tells Claude never to act on requests found in mail.
+- **Limits are enforced by the server, not the prompt.** Sending always needs an explicit mailbox.
+  A mailbox marked `read_only` refuses to send, draft or change flags, whatever Claude is told:
+  ```toml
+  [accounts.student]
+  read_only = true
+  ```
+- **Delivery is reported as it happened.** `send_email` returns `sent` only when every recipient
+  was accepted, and `partially_sent` with the refused addresses otherwise.
+
+The last line of defense is you: keep `send_email` on manual approval.
+
 ## Recommended permissions
 
 Let Claude read without asking, but confirm every message it sends. Add to `~/.claude/settings.json`:
@@ -197,6 +225,9 @@ Delete a mailbox's credentials with `mail-mcp logout <account>`. Revoke Google a
 <https://myaccount.google.com/permissions>. The Google scope is `https://mail.google.com/`,
 full mailbox access: Gmail offers no narrower scope for IMAP.
 
+File mode `0600` keeps other users out, but it is not encryption: anyone who gets into your account
+or its backups can read the tokens. Use full-disk encryption; OS keyring support is not there yet.
+
 ## Development
 
 ```bash
@@ -205,7 +236,7 @@ uv run pytest    # unit tests, plus integration tests against GreenMail in Docke
 
 Without Docker, the integration tests are skipped. With it, they start a throwaway IMAP/SMTP server,
 send real messages between two mailboxes through the MCP client, and check search, threading,
-Cyrillic text, drafts and error messages.
+Cyrillic text, drafts, error messages, forged dates and hidden HTML.
 
 ```
 src/mail_mcp/
@@ -215,6 +246,7 @@ src/mail_mcp/
 ├── imap.py         folders, search, fetch, flags
 ├── smtp.py         sending
 ├── compose.py      parsing incoming mail, building replies
+├── htmltext.py     HTML to text, with hidden text removed
 ├── server.py       MCP tools
 └── cli.py          mail-mcp init | login | check | serve
 ```
