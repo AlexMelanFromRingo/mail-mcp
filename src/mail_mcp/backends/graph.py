@@ -39,6 +39,9 @@ _SPECIAL = {
 _INBOX_NAMES = ("", "inbox", "входящие", "вхідні")
 
 SUMMARY_FIELDS = "id,receivedDateTime,from,toRecipients,ccRecipients,subject,isRead,flag"
+# размера в обычных свойствах Graph v1.0 нет — берём MAPI-свойство PR_MESSAGE_SIZE (0x0E08, байты)
+SIZE_PROPERTY = "Integer 0x0E08"
+SIZE_EXPAND = f"singleValueExtendedProperties($filter=id eq '{SIZE_PROPERTY}')"
 FOLDER_FIELDS = "id,displayName,childFolderCount"
 FOLDER_PAGE = 100
 FOLDER_DEPTH = 3  # "Входящие/Курсы/2026" — глубже не спускаемся
@@ -126,8 +129,20 @@ def _summary(item: dict[str, Any]) -> dict[str, Any]:
         **headers,
         "unread": item.get("isRead") is False,
         "starred": (item.get("flag") or {}).get("flagStatus") == "flagged",
-        "size_kb": None,  # размера письма в Graph v1.0 нет среди обычных свойств
+        "size_kb": _size_kb(item),
     }
+
+
+def _size_kb(item: dict[str, Any]) -> float | None:
+    """Graph возвращает id свойства по-своему ("Integer 0xe08"), поэтому сравниваем номер, а не строку."""
+    for prop in item.get("singleValueExtendedProperties") or []:
+        kind, _, tag = str(prop.get("id", "")).partition(" ")
+        try:
+            if kind.lower() == "integer" and int(tag, 16) == 0x0E08:
+                return round(int(prop["value"]) / 1024, 1)
+        except (KeyError, TypeError, ValueError):
+            return None
+    return None
 
 
 def _kql_phrase(value: str | None) -> str | None:
@@ -271,7 +286,8 @@ class GraphMailbox:
 
     def _search_filter(self, path: str, folder: str, query: Query, limit: int) -> tuple[list[dict[str, Any]], int]:
         params: dict[str, Any] = {
-            "$select": SUMMARY_FIELDS, "$orderby": "receivedDateTime desc", "$top": limit, "$count": "true",
+            "$select": SUMMARY_FIELDS, "$expand": SIZE_EXPAND, "$orderby": "receivedDateTime desc", "$top": limit,
+            "$count": "true",
         }
         if query.since or query.before or query.unread_only:
             # поле из $orderby обязано стоять в $filter первым, иначе Graph отвечает InefficientFilter
@@ -289,7 +305,7 @@ class GraphMailbox:
     def _search_kql(
         self, path: str, folder: str, kql: str, unread_only: bool, limit: int
     ) -> tuple[list[dict[str, Any]], int]:
-        params = {"$search": _search_value(kql), "$select": SUMMARY_FIELDS, "$top": SEARCH_WINDOW}
+        params = {"$search": _search_value(kql), "$select": SUMMARY_FIELDS, "$expand": SIZE_EXPAND, "$top": SEARCH_WINDOW}
         data = self._messages_page(path, params, folder)
         items = list(data.get("value", []))
         while len(items) < SEARCH_WINDOW and (link := data.get("@odata.nextLink")) and link.startswith(GRAPH_URL + "/"):

@@ -281,6 +281,12 @@ class FakeGraph(BaseAdapter):
             raise BadRequest("Invalid base64 string for MIME content.") from e
 
     @staticmethod
+    def _expand(projected: dict[str, Any], stored: dict[str, Any], params: dict[str, str]) -> dict[str, Any]:
+        if "0x0E08" in params.get("$expand", ""):  # Graph отдаёт id свойства в нижнем регистре
+            projected["singleValueExtendedProperties"] = [{"id": "Integer 0xe08", "value": str(len(stored["_mime"]))}]
+        return projected
+
+    @staticmethod
     def _select(item: dict[str, Any], params: dict[str, str]) -> dict[str, Any]:
         if "$select" not in params:
             return item
@@ -330,7 +336,8 @@ class FakeGraph(BaseAdapter):
                         items = [x for x in items if x["isRead"] is (m.group(3) == "true")]
             if params.get("$orderby") == "receivedDateTime desc":
                 items.sort(key=lambda x: x["receivedDateTime"], reverse=True)
-        page = self._page([self._select(self._message_json(m["id"]), params) for m in items], parts, params,
+        page = self._page([self._expand(self._select(self._message_json(m["id"]), params), m, params) for m in items],
+                          parts, params,
                           self.message_page)
         if params.get("$count") == "true":
             page["@odata.count"] = len(items)
@@ -521,7 +528,7 @@ def test_search_newest_first_with_summaries(box, fake, ids):
         "cc": '"Petrov, Ivan" <ivan@uni.edu>',
         "unread": False,
         "starred": True,
-        "size_kb": None,
+        "size_kb": round(len(fake.messages[ids["new"]]["_mime"]) / 1024, 1),
     }
     assert messages[2]["from"] == "Иван Петров <ivan@uni.edu>" and "cc" not in messages[2]
     [call] = fake.calls

@@ -33,7 +33,7 @@ LOCAL_MODEL = "sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2"  # 0
 VOYAGE_MODEL = "voyage-4"
 VOYAGE_ENDPOINT = "https://ai.mongodb.com/v1/embeddings"
 TEXT_CHARS = 2000
-SKIP_BODY_KB = 10 * 1024  # письма больше 10 МБ индексируются по теме и отправителю, без скачивания
+SKIP_BODY_KB = 10 * 1024  # письма больше 10 МБ (или неизвестного размера) — только тема и отправитель
 BATCH = 32
 
 Progress = Callable[[str], None]
@@ -247,7 +247,9 @@ def update(
                         texts = []
                         for summary in batch:
                             msg = None
-                            if (summary.get("size_kb") or 0) <= SKIP_BODY_KB:
+                            size = summary.get("size_kb")
+                            # размер неизвестен — тоже не качаем: письмо может оказаться любым
+                            if size is not None and size <= SKIP_BODY_KB:
                                 raw, _ = box.fetch(folder, summary["uid"])
                                 msg = compose.parse_message(raw)
                             texts.append(_document(msg, summary))

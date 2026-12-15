@@ -135,6 +135,21 @@ def test_update_is_incremental_and_forgets_moved_mail(setup):
         assert index.known("main", "INBOX") == {"1", "3", "4"}
 
 
+def test_unknown_or_huge_size_is_indexed_without_the_body(setup, monkeypatch):
+    config = load_config()
+    original = FakeBox.search
+
+    def sizes(self, folder, query, limit):
+        summaries, total = original(self, folder, query, limit)
+        for s in summaries:
+            s["size_kb"] = {1: None, 2: 50 * 1024}.get(s["uid"], 1)
+        return summaries, total
+
+    monkeypatch.setattr(FakeBox, "search", sizes)
+    semantic.update(config, [config.accounts["main"]])
+    assert setup["main"].fetched == [3]  # размер неизвестен или больше 10 МБ — тело не скачивается
+
+
 def test_max_new_limits_one_refresh(setup):
     config = load_config()
     assert semantic.update(config, list(config.accounts.values()), max_new=2) == {"main": 2, "work": 0}
