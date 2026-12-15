@@ -258,17 +258,22 @@ def _font_px(value: str, parent_px: float) -> float:
 
 
 def _split_top(value: str, sep: str | None = None) -> list[str]:
-    """Разбивает по пробелам (или sep) вне скобок и кавычек."""
+    """Разбивает по пробелам (или sep) вне скобок, строк и url(…) без кавычек."""
     parts: list[str] = []
     current: list[str] = []
-    depth, quote, escaped = 0, "", False
-    for ch in value:
-        if escaped:
-            escaped = False
-        elif ch == "\\":
-            escaped = True
-        elif quote:
+    depth, quote, i = 0, "", 0
+    while i < len(value):
+        ch = value[i]
+        if ch == "\\" and i + 1 < len(value):
+            current.append(value[i : i + 2])
+            i += 2
+            continue
+        if quote:
             quote = "" if ch in (quote, "\n") else quote
+        elif (end := _unquoted_url_end(value, i)) is not None:
+            current.append(value[i:end])
+            i = end
+            continue
         elif ch in "\"'":
             quote = ch
         elif ch == "(":
@@ -278,8 +283,10 @@ def _split_top(value: str, sep: str | None = None) -> list[str]:
         elif depth == 0 and (ch == sep if sep else ch.isspace()):
             parts.append("".join(current))
             current = []
+            i += 1
             continue
         current.append(ch)
+        i += 1
     parts.append("".join(current))
     return [p.strip() for p in parts if p.strip()]
 
@@ -337,6 +344,28 @@ def _expand(prop: str, value: str) -> list[tuple[str, str]]:
     return [(prop, value)]
 
 
+def _unquoted_url_end(text: str, i: int) -> int | None:
+    """Если в позиции i начинается `url(` без кавычек — индекс после его `)`.
+
+    По CSS Syntax §4.3.6 внутри такого url кавычки и `/*` ничего не значат: это один токен до `)`.
+    """
+    if text[i : i + 4].lower() != "url(" or (i and (text[i - 1].isalnum() or text[i - 1] in "-_\\")):
+        return None
+    j = i + 4
+    while j < len(text) and text[j] in " \t\n\r\f":
+        j += 1
+    if j < len(text) and text[j] in "\"'":
+        return None  # url("…") — обычная строка
+    while j < len(text):
+        if text[j] == "\\":
+            j += 2
+            continue
+        if text[j] == ")":
+            return j + 1
+        j += 1
+    return len(text)
+
+
 def _strip_comments(text: str) -> str:
     """Убирает /* … */ вне строк: `font-family:"/*"; display:none` — это строка, а не комментарий.
     Незакрытый комментарий тянется до конца, перевод строки обрывает строку (как в токенизаторе CSS)."""
@@ -351,6 +380,10 @@ def _strip_comments(text: str) -> str:
         if quote:
             if ch == quote or ch == "\n":
                 quote = ""
+        elif (end := _unquoted_url_end(text, i)) is not None:
+            out.append(text[i:end])
+            i = end
+            continue
         elif ch in "\"'":
             quote = ch
         elif text.startswith("/*", i):
