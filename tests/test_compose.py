@@ -181,6 +181,12 @@ def test_relative_font_size_inside_zero_font_stays_hidden():
         # кавычка внутри url() без кавычек не открывает строку
         "<style>.x{display:none}</style><p class=x style=\"background:url(a'b)/*');display:block;'*/\">{}</p>",
         "<style>.x{display:none;background:url(a'b)/*');display:block;'*/}</style><p class=x>{}</p>",
+        # url с escape-последовательностью — всё равно url-токен; «é url(» — тоже
+        "<style>.x{display:none}</style><p class=x style=\"background:\\75 rl(a'b)/*');display:block;'*/\">{}</p>",
+        "<style>.x{display:none}</style><p class=x style=\"font-family:é url(a'b)/*');display:block;'*/\">{}</p>",
+        # вложенный CSS
+        "<style>.p{ & .q{display:none} }</style><div class=p><span class=q>{}</span></div>",
+        "<style>.p{ .q{display:none} }</style><div class=p><span class=q>{}</span></div>",
     ],
 )
 def test_css_tricks_do_not_hide_text_from_the_filter(hidden):

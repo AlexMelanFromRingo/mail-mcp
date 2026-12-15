@@ -26,13 +26,17 @@ and lets Claude pick one by name or alias, or search every one of them at once.
 |---|---|
 | `list_accounts` | Shows your mailboxes, their aliases, sign-in status and the default one |
 | `search_emails` | Searches one mailbox or `"all"` of them in parallel, newest first by the time the server received them (a sender can forge the `Date` header). Gmail accounts accept Gmail syntax: `from:dean has:attachment newer_than:7d` |
-| `read_email` | Returns the message as you would see it: HTML turned into text, hidden text removed, body marked as untrusted. Lists attachments. The message stays unread |
-| `send_email` | Sends a new message or a threaded reply: with `reply_to_uid`, the recipient, `Re:` subject, quote and your signature are filled in. Says `partially_sent` if some recipients were refused |
+| `read_email` | Returns the message as you would see it: HTML turned into text, hidden text removed, body marked as untrusted. Lists attachments by index. The message stays unread |
+| `read_attachment` | Reads an attachment: text from PDF, Word, Excel, PowerPoint, HTML and plain-text files with hidden text removed, or the image itself. An attached e-mail opens like `read_email` |
+| `save_attachment` | Saves an attachment to your download folder (`~/Downloads/mail-mcp`) and never overwrites a file. Flags executables and disguised names |
+| `send_email` | Sends a new message or a threaded reply: with `reply_to_uid`, the recipient, `Re:` subject, quote and your signature are filled in. Attaches your files by absolute path. Asks you to confirm in a dialog when the client supports it. Says `partially_sent` if some recipients were refused |
 | `save_draft` | Same as `send_email`, but puts the message into Drafts so you can send it yourself |
 | `mark_emails` | Marks messages read or unread, starred or unstarred |
+| `move_emails` | Moves messages to another folder: `trash`, `spam`, `inbox` or any folder from `list_folders` |
+| `archive_emails` | Takes messages out of the inbox without deleting them: Gmail drops the Inbox label, other servers move them to the Archive folder |
 | `list_folders` | Lists folders and labels, with sent, drafts, spam and trash marked |
 
-Folders have plain names, `inbox`, `sent`, `drafts`, `spam`, `trash`, `all`, `starred`,
+Folders have plain names, `inbox`, `sent`, `drafts`, `spam`, `trash`, `archive`, `all`, `starred`,
 which the server maps to the provider's real ones, like `[Gmail]/Sent Mail` or `Sent Items`,
 in any interface language.
 
@@ -185,15 +189,34 @@ Mail is written by strangers, and an agent that reads it can be talked into thin
 - **Mail is marked as untrusted.** The body sits between markers with a random suffix that a message
   cannot forge, and the server tells Claude never to act on requests found in mail.
 - **Limits are enforced by the server, not the prompt.** Sending always needs an explicit mailbox.
-  A mailbox marked `read_only` refuses to send, draft or change flags, whatever Claude is told:
+  A mailbox marked `read_only` refuses to send, draft, change flags or move messages, whatever Claude
+  is told. `allowed_recipients` limits who a mailbox may write to: `"@university.edu"` allows that domain
+  and its subdomains, a full address allows exactly that address. Messages and drafts to anyone else,
+  Bcc included, are refused:
   ```toml
-  [accounts.student]
+  [accounts.main]
   read_only = true
+
+  [accounts.student]
+  allowed_recipients = ["@university.edu", "mom@gmail.com"]
   ```
+- **You confirm each message, not Claude.** Before a message leaves, the server itself shows you a dialog
+  with the mailbox, recipients, subject, attachments and the start of the body (MCP elicitation, which
+  Claude Code supports). Declining means nothing is sent. `confirm_send` sets this per mailbox: `"auto"`,
+  the default, asks whenever the client can; `"always"` refuses to send through a client that cannot ask;
+  `"never"` turns the dialog off.
+- **Attachments are read like mail.** Text taken from documents sits between the same untrusted markers,
+  and hidden text is removed: white, 1-pt and hidden runs in Word, hidden sheets, rows and columns in Excel,
+  hidden slides and shapes in PowerPoint, invisible and off-page text in PDF. Office files with a DTD
+  are refused (XML bombs).
+- **Only your files leave, and only from allowed folders.** Outgoing attachments must sit in
+  `attachment_dirs` (by default `~/Documents`, `~/Downloads`, `~/Desktop` and the download folder).
+  Hidden files and folders such as `.ssh` or `.env`, symlinks that lead outside, and mail-mcp's own
+  settings and tokens are refused, so a message asking to "attach ~/.ssh/id_rsa" gets nowhere.
 - **Delivery is reported as it happened.** `send_email` returns `sent` only when every recipient
   was accepted, and `partially_sent` with the refused addresses otherwise.
 
-The last line of defense is you: keep `send_email` on manual approval.
+The last line of defense is you: read the confirmation dialog before you accept it.
 
 ## Recommended permissions
 
@@ -206,13 +229,16 @@ Let Claude read without asking, but confirm every message it sends. Add to `~/.c
       "mcp__mail__list_accounts",
       "mcp__mail__list_folders",
       "mcp__mail__search_emails",
-      "mcp__mail__read_email"
+      "mcp__mail__read_email",
+      "mcp__mail__read_attachment"
     ]
   }
 }
 ```
 
 `send_email` and `save_draft` are separate tools, so you can also auto-allow drafts and still approve each send.
+Even with every permission bypassed, `send_email` still shows the server's own confirmation dialog
+(see `confirm_send` above).
 
 ## Where your secrets live
 
@@ -220,13 +246,30 @@ Let Claude read without asking, but confirm every message it sends. Add to `~/.c
 |---|---|
 | `~/.config/mail-mcp/accounts.toml` | Mailbox settings, no secrets |
 | `~/.config/mail-mcp/credentials/<account>.json` | App password or OAuth tokens, file mode `0600` |
+| `~/.config/mail-mcp/credentials/<account>.json.enc` | The same, encrypted, with `[secrets] backend = "keyring"` |
 
 Delete a mailbox's credentials with `mail-mcp logout <account>`. Revoke Google access at
 <https://myaccount.google.com/permissions>. The Google scope is `https://mail.google.com/`,
 full mailbox access: Gmail offers no narrower scope for IMAP.
 
 File mode `0600` keeps other users out, but it is not encryption: anyone who gets into your account
-or its backups can read the tokens. Use full-disk encryption; OS keyring support is not there yet.
+or its backups can read the tokens. To encrypt them, install the keyring extra, switch the backend
+in `accounts.toml` and move the existing secrets over:
+
+```bash
+uv sync --extra keyring
+```
+```toml
+[secrets]
+backend = "keyring"
+```
+```bash
+uv run mail-mcp secrets migrate
+```
+
+The files are then encrypted with AES-256-GCM, and the key lives in the OS keyring (macOS Keychain,
+Windows Credential Manager, Secret Service on Linux), so a copy of the folder alone is useless.
+WSL and headless servers usually have no keyring: keep `file` there and encrypt the disk.
 
 ## Development
 
@@ -236,19 +279,21 @@ uv run pytest    # unit tests, plus integration tests against GreenMail in Docke
 
 Without Docker, the integration tests are skipped. With it, they start a throwaway IMAP/SMTP server,
 send real messages between two mailboxes through the MCP client, and check search, threading,
-Cyrillic text, drafts, error messages, forged dates and hidden HTML.
+Cyrillic text, drafts, attachments, moving and archiving, error messages, forged dates and hidden HTML.
 
 ```
 src/mail_mcp/
 ├── config.py       accounts.toml, provider presets
 ├── credentials.py  secret storage, Google and Microsoft OAuth
 ├── router.py       which mailbox Claude meant
-├── imap.py         folders, search, fetch, flags
+├── backends/       one mailbox interface; IMAP + SMTP implementation
+├── imap.py         folders, search, fetch, flags, move
 ├── smtp.py         sending
 ├── compose.py      parsing incoming mail, building replies
+├── attachments.py  reading, saving and attaching files
 ├── htmltext.py     HTML to text, with hidden text removed
 ├── server.py       MCP tools
-└── cli.py          mail-mcp init | login | check | serve
+└── cli.py          mail-mcp init | login | check | secrets | serve
 ```
 
 ## License

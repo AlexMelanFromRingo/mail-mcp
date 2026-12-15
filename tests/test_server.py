@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import json
 import smtplib
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
 
 import pytest
 
@@ -33,6 +33,17 @@ imap_security = "none"
 smtp_security = "none"
 read_only = true
 aliases = ["студенческая"]
+
+[accounts.uni]
+email = "me@cs.uni.test"
+provider = "custom"
+imap_host = "127.0.0.1"
+smtp_host = "127.0.0.1"
+imap_security = "none"
+smtp_security = "none"
+append_to_sent = false
+allowed_recipients = ["@uni.test", "dean@other.test"]
+confirm_send = "always"
 """
 
 pytestmark = pytest.mark.anyio
@@ -70,6 +81,8 @@ async def call(client, tool: str, **arguments):
         ("send_email", {"to": "x@y.ru", "subject": "s", "body": "b"}),
         ("save_draft", {"to": "x@y.ru", "subject": "s", "body": "b"}),
         ("mark_emails", {"uids": [1], "read": True}),
+        ("move_emails", {"uids": [1], "to_folder": "trash"}),
+        ("archive_emails", {"uids": [1]}),
     ],
 )
 async def test_read_only_account_refuses_writes_before_touching_the_network(client, monkeypatch, tool, arguments):
@@ -77,14 +90,15 @@ async def test_read_only_account_refuses_writes_before_touching_the_network(clie
         raise AssertionError("сеть не должна вызываться")
 
     monkeypatch.setattr(smtp, "send", no_network)
-    monkeypatch.setattr(server.imap, "connect", no_network)
+    monkeypatch.setattr(server, "open_mailbox", no_network)
     is_error, text = await call(client, tool, account="студенческая", **arguments)
     assert is_error and "только для чтения" in text
 
 
 async def test_list_accounts_shows_read_only(client):
     _, data = await call(client, "list_accounts")
-    assert {a["name"]: a["read_only"] for a in data["accounts"]} == {"main": False, "student": True}
+    assert {a["name"]: a["read_only"] for a in data["accounts"]} == {"main": False, "student": True, "uni": False}
+    assert next(a for a in data["accounts"] if a["name"] == "uni")["allowed_recipients"] == ["@uni.test", "dean@other.test"]
 
 
 async def test_partial_delivery_is_not_reported_as_sent(client, monkeypatch):
@@ -118,7 +132,7 @@ def test_fan_out_isolates_a_crashing_account(config):
         return "ok"
 
     results, errors = server._fan_out(list(config.accounts.values()), work)
-    assert results == {"main": "ok"}
+    assert results == {"main": "ok", "uni": "ok"}
     assert errors == {"student": "ValueError: битое письмо"}
 
 
@@ -128,7 +142,7 @@ def test_google_network_failure_is_a_readable_error(config, monkeypatch):
 
     acc = config.accounts["main"]
     # google-auth хранит expiry в UTC без tz
-    expired = (datetime.now(timezone.utc).replace(tzinfo=None) - timedelta(hours=1)).strftime("%Y-%m-%dT%H:%M:%S")
+    expired = (datetime.now(UTC).replace(tzinfo=None) - timedelta(hours=1)).strftime("%Y-%m-%dT%H:%M:%S")
     data = {"google": {"token": "t", "refresh_token": "r", "client_id": "c", "client_secret": "s", "expiry": expired}}
 
     def offline(self, request):
@@ -136,7 +150,7 @@ def test_google_network_failure_is_a_readable_error(config, monkeypatch):
 
     monkeypatch.setattr(Credentials, "refresh", offline)
     with pytest.raises(MailError, match="нет сети"):
-        credentials._google_access_token(acc, data)
+        credentials._google_access_token(acc, None, data)
 
 
 @pytest.mark.parametrize(
@@ -154,3 +168,151 @@ def test_smtp_auth_failure_explains_the_cause(config, provider, reply, expected)
     acc = replace(config.accounts["main"], provider=provider)
     error = smtp._auth_failed(acc, smtplib.SMTPAuthenticationError(535, reply))
     assert expected in str(error)
+
+
+# --- белый список получателей, подтверждение отправки, вложения -----------------------
+
+
+@pytest.mark.parametrize(
+    ("address", "allowed"),
+    [
+        ("prof@uni.test", True),
+        ("Prof@CS.Uni.Test", True),  # поддомен, регистр не важен
+        ("dean@other.test", True),
+        ("someone@other.test", False),
+        ("x@evil-uni.test", False),  # похожий домен — не поддомен
+        ("x@uni.test.evil.com", False),
+    ],
+)
+def test_recipient_allowlist(address, allowed):
+    assert server.recipient_allowed(address, ("@uni.test", "dean@other.test")) is allowed
+
+
+def _capture_send(monkeypatch) -> list:
+    sent = []
+    monkeypatch.setattr(smtp, "send", lambda acc, config, msg: sent.append(msg) or {})
+    return sent
+
+
+async def test_allowlist_blocks_before_sending(client, monkeypatch):
+    sent = _capture_send(monkeypatch)
+    is_error, text = await call(client, "send_email", account="main", to="a@uni.test", subject="s", body="b")
+    assert not is_error  # у main ограничений нет
+    is_error, text = await call(
+        client, "send_email", account="uni", to="prof@uni.test", bcc="leak@evil.test", subject="s", body="b"
+    )
+    assert is_error and "leak@evil.test" in text and "не отправлено" in text
+    assert len(sent) == 1
+
+
+async def test_allowlist_applies_to_drafts(client, monkeypatch):
+    monkeypatch.setattr(server, "open_mailbox", lambda *_: pytest.fail("черновик не должен сохраняться"))
+    is_error, text = await call(client, "save_draft", account="uni", to="x@evil.test", subject="s", body="b")
+    assert is_error and "x@evil.test" in text
+
+
+def _elicitation(action: str, confirm: bool = True):
+    from mcp_types import ElicitResult
+
+    seen = []
+
+    async def callback(context, params):
+        seen.append(params.message)
+        return ElicitResult(action=action, content={"confirm": confirm} if action == "accept" else None)
+
+    return callback, seen
+
+
+# legacy — elicitation отдельным запросом посреди вызова (stdio, протоколы до 2026-07-28);
+# auto — InputRequiredResult и повторный вызов (2026-07-28 и новее)
+MODES = pytest.mark.parametrize("mode", ["legacy", "auto"])
+
+
+async def _client_with(callback, mode):
+    from mcp import Client
+
+    return Client(server.mcp, elicitation_callback=callback, mode=mode)
+
+
+@MODES
+@pytest.mark.parametrize(("action", "confirm"), [("decline", True), ("cancel", True), ("accept", False)])
+async def test_declined_confirmation_does_not_send(config, monkeypatch, action, confirm, mode):
+    sent = _capture_send(monkeypatch)
+    callback, seen = _elicitation(action, confirm)
+    async with await _client_with(callback, mode) as c:
+        is_error, text = await call(c, "send_email", account="uni", to="prof@uni.test", subject="Курсовая", body="Текст")
+    assert is_error and "НЕ отправлено" in text
+    assert sent == []
+    assert "Кому: prof@uni.test" in seen[0] and "Курсовая" in seen[0] and "Текст" in seen[0]
+
+
+@MODES
+async def test_confirmed_message_is_sent(config, monkeypatch, mode):
+    sent = _capture_send(monkeypatch)
+    callback, _ = _elicitation("accept")
+    async with await _client_with(callback, mode) as c:
+        is_error, data = await call(c, "send_email", account="uni", to="prof@uni.test", subject="s", body="b")
+    assert not is_error and data["status"] == "sent" and data["confirmed_by_user"] is True
+    assert len(sent) == 1
+
+
+async def test_always_confirm_refuses_clients_without_elicitation(client, monkeypatch):
+    sent = _capture_send(monkeypatch)
+    is_error, text = await call(client, "send_email", account="uni", to="prof@uni.test", subject="s", body="b")
+    assert is_error and "elicitation" in text and sent == []
+
+
+@pytest.fixture
+def documents(tmp_path, tmp_path_factory):
+    home = tmp_path_factory.mktemp("home")  # вне папки конфигурации: её файлы прикладывать запрещено
+    (home / "Documents").mkdir(parents=True)
+    (home / ".ssh").mkdir()
+    (home / ".ssh" / "id_ed25519").write_text("SECRET KEY")
+    (home / "Documents" / ".env").write_text("TOKEN=1")
+    (home / "Documents" / "cv.pdf").write_bytes(b"%PDF-1.4 fake")
+    (home / "Documents" / "link-to-key").symlink_to(home / ".ssh" / "id_ed25519")
+    config_text = (tmp_path / "accounts.toml").read_text()
+    (tmp_path / "accounts.toml").write_text(f'attachment_dirs = ["{home / "Documents"}"]\n' + config_text)
+    return home
+
+
+@pytest.mark.parametrize(
+    ("relative", "error"),
+    [
+        (".ssh/id_ed25519", "только файлы из"),
+        ("Documents/.env", "скрытые"),
+        ("Documents/link-to-key", "только файлы из"),  # симлинк наружу
+        ("Documents/nope.pdf", "не найден"),
+    ],
+)
+async def test_attachments_outside_allowed_folders_are_refused(client, monkeypatch, documents, relative, error):
+    await _refused(client, monkeypatch, str(documents / relative), error)
+
+
+async def test_mail_mcp_own_files_are_never_attached(client, monkeypatch, tmp_path):
+    secret = tmp_path / "credentials" / "main.json"  # tmp_path — папка конфигурации в тестах
+    secret.parent.mkdir(exist_ok=True)
+    secret.write_text("{}")
+    config_text = (tmp_path / "accounts.toml").read_text()
+    (tmp_path / "accounts.toml").write_text(f'attachment_dirs = ["{tmp_path}"]\n' + config_text)
+    await _refused(client, monkeypatch, str(secret), "конфиг и токены")
+
+
+async def _refused(client, monkeypatch, path, error):
+    sent = _capture_send(monkeypatch)
+    is_error, text = await call(
+        client, "send_email", account="main", to="a@b.test", subject="s", body="b", attachments=[path]
+    )
+    assert is_error and error in text and sent == []
+
+
+async def test_attachment_from_allowed_folder_is_sent(client, monkeypatch, documents):
+    sent = _capture_send(monkeypatch)
+    is_error, data = await call(
+        client, "send_email", account="main", to="a@b.test", subject="s", body="b",
+        attachments=[str(documents / "Documents" / "cv.pdf")],
+    )
+    assert not is_error, data
+    assert data["attachments"] == ["cv.pdf"]
+    [part] = list(sent[0].iter_attachments())
+    assert part.get_content_type() == "application/pdf" and part.get_content() == b"%PDF-1.4 fake"

@@ -1,4 +1,4 @@
-"""Командная строка: mail-mcp [serve|init|accounts|login|logout|check]."""
+"""Командная строка: mail-mcp [serve|init|accounts|login|logout|check|secrets]."""
 
 from __future__ import annotations
 
@@ -30,9 +30,10 @@ def cmd_accounts() -> None:
 
     config = load_config()
     for acc in config.accounts.values():
-        mark = "✓" if has_credentials(acc) else "✗ нужен login"
+        mark = "✓" if has_credentials(acc, config) else "✗ нужен login"
         default = "  (по умолчанию)" if acc.name == config.default else ""
-        print(f"{acc.name:<14} {acc.email:<36} {acc.provider:<9} {acc.auth:<8} {mark}{default}")
+        flags = " read-only" if acc.read_only else ""
+        print(f"{acc.name:<14} {acc.email:<36} {acc.provider:<9} {acc.api:<6} {acc.auth:<8} {mark}{flags}{default}")
 
 
 def cmd_login(name: str) -> None:
@@ -56,22 +57,40 @@ def cmd_check(name: str | None) -> None:
     from imapclient.imapclient import SENT
 
     from . import imap, smtp
+    from .backends import open_mailbox
 
     config = load_config()
     accounts = [_get(config, name)] if name else list(config.accounts.values())
     failed = False
     for acc in accounts:
         try:
-            with imap.connect(acc, config) as client:
-                inbox = client.select_folder("INBOX", readonly=True)
-                sent = imap.special_folder(client, SENT)
-            smtp.check_login(acc, config)
-            print(f"✓ {acc.name}: IMAP и SMTP ок — во входящих {inbox[b'EXISTS']} писем, «Отправленные» = {sent!r}")
+            if acc.api == "imap":
+                with imap.connect(acc, config) as client:
+                    inbox = client.select_folder("INBOX", readonly=True)
+                    sent = imap.special_folder(client, SENT)
+                if not acc.read_only:
+                    smtp.check_login(acc, config)
+                what = "IMAP" if acc.read_only else "IMAP и SMTP"
+                print(f"✓ {acc.name}: {what} ок — во входящих {inbox[b'EXISTS']} писем, «Отправленные» = {sent!r}")
+            else:
+                with open_mailbox(acc, config) as box:
+                    folders = box.list_folders()
+                api = {"gmail": "Gmail API", "graph": "Microsoft Graph"}[acc.api]
+                print(f"✓ {acc.name}: {api} ок — папок и ярлыков: {len(folders)}")
         except MailError as e:
             failed = True
             print(f"✗ {acc.name}: {e}")
     if failed:
         sys.exit(1)
+
+
+def cmd_secrets_migrate() -> None:
+    from .credentials import migrate_secrets
+
+    config = load_config()
+    moved = migrate_secrets(config)
+    where = "зашифрованы ключом из keyring" if config.secrets_backend == "keyring" else "лежат в файлах 0600"
+    print(f"Перенесено: {', '.join(moved) or 'нечего'}. Теперь секреты {where}.")
 
 
 def main(argv: list[str] | None = None) -> None:
@@ -82,7 +101,9 @@ def main(argv: list[str] | None = None) -> None:
     sub.add_parser("accounts", help="показать ящики и статус входа")
     sub.add_parser("login", help="войти в ящик (пароль приложения или OAuth)").add_argument("account")
     sub.add_parser("logout", help="удалить сохранённые учётные данные").add_argument("account")
-    sub.add_parser("check", help="проверить IMAP+SMTP вход (ничего не отправляет)").add_argument("account", nargs="?")
+    sub.add_parser("check", help="проверить вход в ящик (ничего не отправляет)").add_argument("account", nargs="?")
+    secrets = sub.add_parser("secrets", help="хранилище учётных данных")
+    secrets.add_argument("action", choices=["migrate"], help="migrate — переложить секреты в backend из [secrets]")
     args = parser.parse_args(argv)
 
     if args.command in (None, "serve"):
@@ -102,6 +123,8 @@ def main(argv: list[str] | None = None) -> None:
                 cmd_logout(args.account)
             case "check":
                 cmd_check(args.account)
+            case "secrets":
+                cmd_secrets_migrate()
     except MailError as e:
         print(f"Ошибка: {e}", file=sys.stderr)
         sys.exit(1)

@@ -21,10 +21,15 @@ classifiers = [
     "Topic :: Communications :: Email :: Post-Office :: IMAP",
 ]
 dependencies = [
+    "cryptography>=42",
+    "defusedxml>=0.7",
     "google-auth-oauthlib>=1.2",
     "imapclient>=3.0",
     "mcp>=2.3,<3",
     "msal>=1.31",
+    "pypdf>=5.1",
+    "requests>=2.31",
+    "tinycss2>=1.4",
 ]
 
 [project.urls]
@@ -34,12 +39,17 @@ Issues = "https://github.com/AlexMelanFromRingo/mail-mcp/issues"
 [project.scripts]
 mail-mcp = "mail_mcp:main"
 
+[project.optional-dependencies]
+keyring = [
+    "keyring>=25",
+]
+
 [build-system]
 requires = ["uv_build>=0.11.14,<0.12.0"]
 build-backend = "uv_build"
 
 [dependency-groups]
 dev = [
-    "aiosmtpd>=1.4.6",
+    "keyring>=25",
     "pytest>=9.2.0",
 ]

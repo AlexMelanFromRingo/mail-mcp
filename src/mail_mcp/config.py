@@ -5,7 +5,7 @@ from __future__ import annotations
 import os
 import re
 import tomllib
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Literal
 
@@ -13,6 +13,8 @@ from .errors import ConfigError
 
 AuthMethod = Literal["password", "oauth"]
 Security = Literal["ssl", "starttls", "none"]
+Api = Literal["imap", "gmail", "graph"]  # чем ходить в ящик: IMAP/SMTP, Gmail API, Microsoft Graph
+ConfirmSend = Literal["auto", "always", "never"]
 
 _NAME_RE = re.compile(r"^[a-z0-9][a-z0-9_-]*$")
 _LOCAL_HOSTS = {"localhost", "127.0.0.1", "::1"}
@@ -73,7 +75,13 @@ class Account:
     aliases: tuple[str, ...] = ()
     display_name: str | None = None
     signature: str | None = None
-    read_only: bool = False  # только чтение: send_email / save_draft / mark_emails запрещены
+    read_only: bool = False  # только чтение: ничего не отправлять и не менять в ящике
+    api: Api = "imap"
+    # кому можно писать: "@uni.edu" (домен и его поддомены) или точный адрес; пусто — кому угодно
+    allowed_recipients: tuple[str, ...] = ()
+    # подтверждение отправки диалогом клиента (MCP elicitation): auto — если клиент умеет,
+    # always — без диалога не отправлять, never — полагаться только на разрешения клиента
+    confirm_send: ConfirmSend = "auto"
 
 
 @dataclass(frozen=True)
@@ -84,6 +92,10 @@ class Config:
     microsoft_client_id: str | None
     microsoft_tenant: str
     path: Path
+    download_dir: Path = field(default_factory=lambda: Path("~/Downloads/mail-mcp").expanduser())
+    # откуда разрешено прикладывать файлы к исходящим (защита от «приложи ~/.ssh/id_rsa»)
+    attachment_dirs: tuple[Path, ...] = ()
+    secrets_backend: Literal["file", "keyring"] = "file"
 
 
 def _require(table: dict[str, Any], key: str, where: str) -> Any:
@@ -148,6 +160,24 @@ def _parse_account(name: str, raw: dict[str, Any]) -> Account:
     if not isinstance(read_only, bool):
         raise ConfigError(f"{where}: `read_only` — true или false")
 
+    api = raw.get("api", "imap")
+    if api not in ("imap", "gmail", "graph"):
+        raise ConfigError(f"{where}: `api` = imap | gmail | graph")
+    if api == "gmail" and (auth != "oauth" or oauth_provider != "google"):
+        raise ConfigError(f"{where}: api = \"gmail\" работает только с auth = \"oauth\" через Google")
+    if api == "graph" and (auth != "oauth" or oauth_provider != "microsoft"):
+        raise ConfigError(f"{where}: api = \"graph\" работает только с auth = \"oauth\" через Microsoft")
+    if api != "imap":  # TODO(next commit): бэкенды Gmail API и Graph
+        raise ConfigError(f"{where}: api = {api!r} ещё не готов, пока доступен только \"imap\"")
+
+    allowed = raw.get("allowed_recipients", [])
+    if not isinstance(allowed, list) or not all(isinstance(a, str) and "@" in a for a in allowed):
+        raise ConfigError(f"{where}: `allowed_recipients` — список вида [\"@uni.edu\", \"dean@uni.edu\"]")
+
+    confirm_send = raw.get("confirm_send", "auto")
+    if confirm_send not in ("auto", "always", "never"):
+        raise ConfigError(f"{where}: `confirm_send` = auto | always | never")
+
     return Account(
         name=name,
         email=email,
@@ -167,6 +197,9 @@ def _parse_account(name: str, raw: dict[str, Any]) -> Account:
         display_name=raw.get("display_name"),
         signature=raw.get("signature"),
         read_only=read_only,
+        api=api,
+        allowed_recipients=tuple(a.strip().lower() for a in allowed),
+        confirm_send=confirm_send,
     )
 
 
@@ -193,6 +226,14 @@ def load_config(path: Path | None = None) -> Config:
     microsoft = oauth.get("microsoft", {})
     secrets = google.get("client_secrets_file")
 
+    download_dir = Path(str(data.get("download_dir", "~/Downloads/mail-mcp"))).expanduser()
+    attachment_dirs = data.get("attachment_dirs", ["~/Documents", "~/Downloads", "~/Desktop"])
+    if not isinstance(attachment_dirs, list) or not all(isinstance(d, str) for d in attachment_dirs):
+        raise ConfigError(f"{path}: `attachment_dirs` — список папок")
+    backend = (data.get("secrets") or {}).get("backend", "file")
+    if backend not in ("file", "keyring"):
+        raise ConfigError(f"{path}: [secrets] backend = file | keyring")
+
     return Config(
         accounts=accounts,
         default=default,
@@ -200,6 +241,9 @@ def load_config(path: Path | None = None) -> Config:
         microsoft_client_id=microsoft.get("client_id"),
         microsoft_tenant=microsoft.get("tenant", "common"),
         path=path,
+        download_dir=download_dir,
+        attachment_dirs=tuple(Path(d).expanduser() for d in [*attachment_dirs, str(download_dir)]),
+        secrets_backend=backend,
     )
 
 
@@ -208,6 +252,10 @@ EXAMPLE_CONFIG = """\
 #
 # default — ящик для поиска/просмотра, когда Claude не указал, с каким работать.
 default = "main"
+
+# Вложения (ключи верхнего уровня — до первой [таблицы]): куда сохранять полученные и откуда разрешено прикладывать к исходящим.
+# download_dir = "~/Downloads/mail-mcp"
+# attachment_dirs = ["~/Documents", "~/Downloads", "~/Desktop"]
 
 # --- OAuth-клиенты (нужны только аккаунтам с auth = "oauth") ---------------------
 [oauth.google]
@@ -218,6 +266,9 @@ client_secrets_file = "~/.config/mail-mcp/google_client_secret.json"
 # client_id = "00000000-0000-0000-0000-000000000000"   # App registration в Entra ID
 # tenant = "organizations"                              # или "common" / id тенанта вуза
 
+# [secrets]
+# backend = "keyring"         # шифровать токены ключом из системного keyring (uv sync --extra keyring)
+
 # --- Ящики ------------------------------------------------------------------------
 [accounts.main]
 email = "you@gmail.com"
@@ -225,7 +276,8 @@ provider = "gmail"            # gmail | microsoft | yandex | mailru | custom
 auth = "oauth"                # oauth | password (пароль приложения)
 display_name = "Имя Фамилия"
 aliases = ["основная", "личная", "personal"]
-# read_only = true            # запретить отправку, черновики и пометки с этого ящика
+# read_only = true            # запретить отправку, черновики, пометки и перемещение
+# confirm_send = "auto"       # auto | always | never — подтверждать отправку диалогом
 
 [accounts.student]
 email = "you@student.university.edu"
@@ -233,6 +285,7 @@ provider = "gmail"            # студенческий Google Workspace — т
 auth = "password"
 display_name = "Имя Фамилия"
 aliases = ["студенческая", "учёба", "uni"]
+allowed_recipients = ["@university.edu"]   # писать с этого ящика только внутри вуза
 signature = \"\"\"
 --
 Имя Фамилия, группа ИВТ-21

@@ -13,8 +13,8 @@ from datetime import date, datetime
 from typing import Any
 
 from imapclient import IMAPClient
-from imapclient.imapclient import ALL, ARCHIVE, DRAFTS, FLAGGED, JUNK, SEEN, SENT, TRASH
 from imapclient.exceptions import IMAPClientError, LoginError
+from imapclient.imapclient import ALL, ARCHIVE, DRAFTS, FLAGGED, JUNK, SEEN, SENT, TRASH
 
 from .compose import format_received, parse_headers, summarize_headers
 from .config import Account, Config
@@ -147,17 +147,36 @@ def build_criteria(
     return criteria or ["ALL"]
 
 
-def search(client: IMAPClient, folder: str, criteria: list[Any], limit: int) -> tuple[list[int], int]:
-    """UID'ы подходящих писем, новые первыми, плюс общее число совпадений.
+SCAN_WINDOW = 1000  # сколько последних по UID писем пересортировать по дате, если сервер не умеет SORT
 
-    Окно выбирается по UID (он растёт с поступлением письма в папку и не зависит от отправителя),
-    окончательный порядок задаёт INTERNALDATE в fetch_summaries.
+
+def search(client: IMAPClient, folder: str, criteria: list[Any], limit: int) -> tuple[list[int], int]:
+    """UID'ы самых новых по времени получения (INTERNALDATE) писем и общее число совпадений.
+
+    Если сервер умеет SORT (RFC 5256), сортирует он сам. Иначе (Gmail, Exchange) берём хвост
+    из SCAN_WINDOW последних UID и сортируем его по INTERNALDATE: UID растёт с поступлением письма
+    в папку, так что настоящие новые туда попадают, а письма, перенесённые из старых папок
+    со старой датой, опускаются на своё место.
     """
     select(client, folder)
     needs_utf8 = any(isinstance(c, str) and not c.isascii() for c in criteria)
-    uids = client.search(criteria, charset="UTF-8" if needs_utf8 else None)
-    # UID монотонно растёт с поступлением письма — это дешёвая сортировка «новые сверху»
-    return sorted(uids, reverse=True)[:limit], len(uids)
+    charset = "UTF-8" if needs_utf8 else None
+    uids = client.search(criteria, charset=charset)
+    total = len(uids)
+    if total <= limit:
+        return sorted(uids, reverse=True), total  # точный порядок наведёт fetch_summaries
+    if client.has_capability("SORT"):
+        try:
+            return client.sort(["REVERSE ARRIVAL"], criteria, charset=charset or "US-ASCII")[:limit], total
+        except IMAPClientError:
+            pass  # SORT заявлен, но не справился с критериями (бывает с X-GM-RAW) — сортируем сами
+    tail = sorted(uids)[-max(SCAN_WINDOW, limit):]
+    dates = client.fetch(tail, ["INTERNALDATE"])
+
+    def received(uid: int) -> tuple[datetime, int]:
+        return dates.get(uid, {}).get(b"INTERNALDATE") or datetime.min, uid
+
+    return sorted(tail, key=received, reverse=True)[:limit], total
 
 
 def fetch_summaries(client: IMAPClient, uids: list[int]) -> list[dict[str, Any]]:
@@ -209,6 +228,48 @@ def set_flags(
             client.add_flags(uids, [flag])
         elif value is False:
             client.remove_flags(uids, [flag])
+
+
+def move(client: IMAPClient, folder: str, uids: list[int], target: str) -> tuple[list[int], list[int]]:
+    """Перенести письма; вернуть (перенесённые, не найденные). UID в новой папке будут другими."""
+    if target == folder:
+        raise MailError(f"Письма уже в папке {folder!r}")
+    select(client, folder, readonly=False)
+    present = sorted(client.fetch(uids, ["FLAGS"]))  # MOVE несуществующих UID — молчаливое «ок»
+    missing = [u for u in uids if u not in present]
+    if not present:
+        return [], missing
+    try:
+        if client.has_capability("MOVE"):
+            client.move(present, target)
+        elif client.has_capability("UIDPLUS"):
+            client.copy(present, target)
+            client.delete_messages(present)
+            client.uid_expunge(present)  # только эти UID, а не все письма с флагом \Deleted
+        else:
+            raise MailError(
+                "Сервер не поддерживает ни MOVE, ни UIDPLUS: перенести письма, не рискуя стереть "
+                "чужие помеченные на удаление, нельзя."
+            )
+    except IMAPClientError as e:
+        raise MailError(f"Не удалось перенести письма в {target!r}: {e}. Имена папок — через list_folders.") from e
+    return present, missing
+
+
+def archive_folder(client: IMAPClient, account: Account) -> str:
+    """Куда архивировать: в Gmail — «Вся почта» (письмо просто теряет ярлык «Входящие»),
+    у остальных — папка со SPECIAL-USE \\Archive или с именем Archive/Архив."""
+    if account.gmail_extensions and (all_mail := client.find_special_folder(ALL)):
+        return all_mail
+    if found := client.find_special_folder(ARCHIVE):
+        return found
+    for _flags, _delim, name in client.list_folders():
+        if name.rsplit("/", 1)[-1].rsplit(".", 1)[-1].casefold() in ("archive", "архив", "архів"):
+            return name
+    raise MailError(
+        f"{account.name}: на сервере нет папки архива. Создай её в почтовом клиенте "
+        "или перенеси письма в нужную папку через move_emails."
+    )
 
 
 def append(client: IMAPClient, folder: str, message: bytes, flags: list[bytes]) -> None:

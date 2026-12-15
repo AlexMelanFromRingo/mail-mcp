@@ -26,9 +26,12 @@ import functools
 import operator
 import re
 from collections import defaultdict
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterable, Iterator
 from dataclasses import dataclass, field, replace
 from html.parser import HTMLParser
+from typing import Any
+
+import tinycss2
 
 VIEWPORT_W = 1000.0  # окно настольного почтового клиента, для @media и vw
 VIEWPORT_H = 800.0
@@ -258,7 +261,11 @@ def _font_px(value: str, parent_px: float) -> float:
 
 
 def _split_top(value: str, sep: str | None = None) -> list[str]:
-    """Разбивает по пробелам (или sep) вне скобок, строк и url(…) без кавычек."""
+    """Разбивает по пробелам (или sep) вне скобок и строк.
+
+    На вход идёт только каноническая сериализация tinycss2: комментариев в ней нет, битый url() заменён
+    на `url([bad url])`, а кавычки и скобки внутри url() экранированы — поэтому хватает простого сканера.
+    """
     parts: list[str] = []
     current: list[str] = []
     depth, quote, i = 0, "", 0
@@ -270,10 +277,6 @@ def _split_top(value: str, sep: str | None = None) -> list[str]:
             continue
         if quote:
             quote = "" if ch in (quote, "\n") else quote
-        elif (end := _unquoted_url_end(value, i)) is not None:
-            current.append(value[i:end])
-            i = end
-            continue
         elif ch in "\"'":
             quote = ch
         elif ch == "(":
@@ -344,58 +347,6 @@ def _expand(prop: str, value: str) -> list[tuple[str, str]]:
     return [(prop, value)]
 
 
-def _unquoted_url_end(text: str, i: int) -> int | None:
-    """Если в позиции i начинается `url(` без кавычек — индекс после его `)`.
-
-    По CSS Syntax §4.3.6 внутри такого url кавычки и `/*` ничего не значат: это один токен до `)`.
-    """
-    if text[i : i + 4].lower() != "url(" or (i and (text[i - 1].isalnum() or text[i - 1] in "-_\\")):
-        return None
-    j = i + 4
-    while j < len(text) and text[j] in " \t\n\r\f":
-        j += 1
-    if j < len(text) and text[j] in "\"'":
-        return None  # url("…") — обычная строка
-    while j < len(text):
-        if text[j] == "\\":
-            j += 2
-            continue
-        if text[j] == ")":
-            return j + 1
-        j += 1
-    return len(text)
-
-
-def _strip_comments(text: str) -> str:
-    """Убирает /* … */ вне строк: `font-family:"/*"; display:none` — это строка, а не комментарий.
-    Незакрытый комментарий тянется до конца, перевод строки обрывает строку (как в токенизаторе CSS)."""
-    out: list[str] = []
-    i, n, quote = 0, len(text), ""
-    while i < n:
-        ch = text[i]
-        if ch == "\\" and i + 1 < n:
-            out.append(text[i : i + 2])
-            i += 2
-            continue
-        if quote:
-            if ch == quote or ch == "\n":
-                quote = ""
-        elif (end := _unquoted_url_end(text, i)) is not None:
-            out.append(text[i:end])
-            i = end
-            continue
-        elif ch in "\"'":
-            quote = ch
-        elif text.startswith("/*", i):
-            end = text.find("*/", i + 2)
-            out.append(" ")
-            i = n if end == -1 else end + 2
-            continue
-        out.append(ch)
-        i += 1
-    return "".join(out)
-
-
 _CSS_ESCAPE = re.compile(r"\\(?:([0-9a-fA-F]{1,6})[ \t\n\r\f]?|(.))", re.DOTALL)
 
 
@@ -411,29 +362,34 @@ def _css_unescape(text: str) -> str:
     return _CSS_ESCAPE.sub(repl, text)
 
 
-def declarations(text: str) -> list[tuple[str, str, bool]]:
-    """`a: b !important; …` → [(свойство, значение, important)], шорткаты развёрнуты."""
+def _declaration(prop: str, value: str, important: bool) -> list[tuple[str, str, bool]]:
+    if prop.startswith("--"):
+        return [(prop, value, important)]
+    value = value.lower()
+    if prop in _SHORTHANDS:
+        if "var(" in value:  # разворачиваем после подстановки переменных
+            return [(longhand, f"\x00{prop}\x00{value}", important) for longhand in _SHORTHANDS[prop]]
+        return [(p, v, important) for p, v in _expand(prop, value)]
+    return [(prop, value, important)] if prop in _RELEVANT else []
+
+
+def _declarations_from(nodes: Iterable[Any]) -> list[tuple[str, str, bool]]:
     result: list[tuple[str, str, bool]] = []
-    for decl in _split_top(_strip_comments(text), ";"):
-        if ":" not in decl:
-            continue
-        prop, value = (_css_unescape(s).strip() for s in decl.split(":", 1))
-        prop = prop.lower()
-        important = False
-        if m := re.search(r"!\s*important\s*$", value, re.IGNORECASE):
-            important, value = True, value[: m.start()].strip()
-        if prop.startswith("--"):
-            result.append((prop, value, important))
-            continue
-        value = value.lower()
-        if prop in _SHORTHANDS:
-            if "var(" in value:  # разворачиваем после подстановки переменных
-                result += [(longhand, f"\x00{prop}\x00{value}", important) for longhand in _SHORTHANDS[prop]]
-            else:
-                result += [(p, v, important) for p, v in _expand(prop, value)]
-        elif prop in _RELEVANT:
-            result.append((prop, value, important))
+    for node in nodes:
+        if node.type == "declaration":
+            prop = node.name if node.name.startswith("--") else node.lower_name
+            result += _declaration(prop, tinycss2.serialize(node.value).strip(), node.important)
     return result
+
+
+def declarations(text: str) -> list[tuple[str, str, bool]]:
+    """`a: b !important; …` → [(свойство, значение, important)], шорткаты развёрнуты.
+
+    Разбор — токенизатором CSS Syntax 3 (tinycss2): комментарии, строки, url(), escape-последовательности
+    понимаются как в браузере. Значение — каноническая сериализация токенов: в ней нет комментариев,
+    а кавычки и скобки внутри url() экранированы.
+    """
+    return _declarations_from(tinycss2.parse_declaration_list(text, skip_comments=True, skip_whitespace=True))
 
 
 # ---------------------------------------------------------------- селекторы
@@ -777,6 +733,16 @@ def _media_applies(query: str) -> Tri:
     return _any(iter(results))
 
 
+def _split_commas(tokens: list[Any]) -> list[list[Any]]:
+    groups: list[list[Any]] = [[]]
+    for token in tokens:
+        if token.type == "literal" and token.value == ",":
+            groups.append([])
+        else:
+            groups[-1].append(token)
+    return [g for g in groups if g]
+
+
 @dataclass
 class _Rule:
     parts: list[tuple[str, _Compound]]
@@ -817,44 +783,53 @@ class _Stylesheet:
                 self._walk(css, certain and applies is True)
 
     def _walk(self, css: str, certain: bool) -> None:
-        css = _strip_comments(css)
-        css = re.sub(r"@(?:import|charset|namespace)[^;{]*;", "", css, flags=re.IGNORECASE)
-        i = 0
-        while (brace := css.find("{", i)) != -1:
-            prelude = css[i:brace].strip()
-            depth, j = 1, brace + 1
-            while j < len(css) and depth:
-                depth += {"{": 1, "}": -1}.get(css[j], 0)
-                j += 1
-            body, i = css[brace + 1 : j - 1], j
-            if prelude.startswith("@"):
-                at = prelude.lower()
-                if at.startswith("@media"):
-                    if (applies := _media_applies(at[6:])) is not False:
-                        self._walk(body, certain and applies is True)
-                elif at.startswith("@layer"):
-                    self._walk(body, certain)
-                elif at.startswith(("@supports", "@container", "@scope", "@document", "@-moz-document")):
-                    self._walk(body, False)  # условие не проверить — такие правила могут только прятать
+        self._rules(tinycss2.parse_stylesheet(css, skip_comments=True, skip_whitespace=True), certain)
+
+    def _rules(self, nodes: Iterable[Any], certain: bool, parent: str | None = None) -> None:
+        for node in nodes:
+            if node.type == "at-rule":
+                keyword, content = node.lower_at_keyword, node.content
+                if content is None:
+                    continue  # @import, @charset… — внешние стили почтовики не грузят
+                inner = tinycss2.parse_rule_list(content, skip_comments=True, skip_whitespace=True)
+                if keyword == "media":
+                    if (applies := _media_applies(tinycss2.serialize(node.prelude))) is not False:
+                        self._rules(inner, certain and applies is True, parent)
+                elif keyword == "layer":
+                    self._rules(inner, certain, parent)
+                elif keyword in ("supports", "container", "scope", "document", "-moz-document", "starting-style"):
+                    self._rules(inner, False, parent)  # условие не проверить — такие правила могут только прятать
                 continue  # @font-face, @keyframes, @page…
-            decls = declarations(body)
-            if not decls:
+            if node.type != "qualified-rule":
                 continue
-            for selector in _split_top(prelude, ","):
-                parts = _parse_complex(selector)
-                if not parts:
-                    continue
-                rule = _Rule(parts, _specificity(parts), self._order, decls, certain)
-                self._order += 1
-                last = parts[-1][1]
-                if last.ids:
-                    self.by_id[last.ids[0].lower()].append(rule)
-                elif last.classes:
-                    self.by_class[last.classes[0].lower()].append(rule)
-                elif last.tag:
-                    self.by_tag[last.tag].append(rule)
-                else:
-                    self.universal.append(rule)
+            selectors = [tinycss2.serialize(part).strip() for part in _split_commas(node.prelude)]
+            if parent is not None:
+                # вложенный CSS (`.a { & .b {…} }`): разворачиваем грубо и только «на скрытие»
+                selectors = [sel.replace("&", f":is({parent})") if "&" in sel else f":is({parent}) {sel}" for sel in selectors]
+            body = tinycss2.parse_blocks_contents(node.content, skip_comments=True, skip_whitespace=True)
+            self._add(selectors, _declarations_from(body), certain and parent is None)
+            nested = [n for n in body if n.type in ("qualified-rule", "at-rule")]
+            if nested:
+                self._rules(nested, False, ", ".join(selectors))
+
+    def _add(self, selectors: list[str], decls: list[tuple[str, str, bool]], certain: bool) -> None:
+        if not decls:
+            return
+        for selector in selectors:
+            parts = _parse_complex(selector)
+            if not parts:
+                continue
+            rule = _Rule(parts, _specificity(parts), self._order, decls, certain)
+            self._order += 1
+            last = parts[-1][1]
+            if last.ids:
+                self.by_id[last.ids[0].lower()].append(rule)
+            elif last.classes:
+                self.by_class[last.classes[0].lower()].append(rule)
+            elif last.tag:
+                self.by_tag[last.tag].append(rule)
+            else:
+                self.universal.append(rule)
 
     def matching(self, el: _El, ancestor_keys: dict[str, int]) -> Iterator[tuple[_Rule, bool]]:
         """Правила, которые могут подходить элементу, и признак «подходит точно»."""

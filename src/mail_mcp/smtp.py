@@ -7,6 +7,7 @@ import ssl
 from collections.abc import Callable
 from email.message import EmailMessage
 
+from . import compose
 from .config import Account, Config
 from .credentials import AuthInfo, get_auth
 from .errors import AuthError, MailError
@@ -66,15 +67,6 @@ def _auth_failed(account: Account, error: smtplib.SMTPAuthenticationError) -> Au
     return AuthError(f"{where} Обнови: mail-mcp login {account.name}")
 
 
-def _envelope_recipients(msg: EmailMessage) -> list[str]:
-    return [
-        address.addr_spec
-        for name in ("To", "Cc", "Bcc")
-        for value in msg.get_all(name, [])
-        for address in value.addresses
-    ]
-
-
 def send(account: Account, config: Config, msg: EmailMessage) -> dict[str, str]:
     """Отправляет письмо. Возвращает получателей, которых сервер отклонил (обычно пусто)."""
     auth = get_auth(account, config)
@@ -82,7 +74,7 @@ def send(account: Account, config: Config, msg: EmailMessage) -> dict[str, str]:
     try:
         with _open(account) as server:
             _login(server, auth)
-            refused = server.send_message(msg, to_addrs=_envelope_recipients(msg))
+            refused = server.send_message(msg, to_addrs=compose.envelope_recipients(msg))
     except smtplib.SMTPAuthenticationError as e:
         raise _auth_failed(account, e) from e
     except smtplib.SMTPRecipientsRefused as e:

@@ -13,7 +13,7 @@ from email.parser import BytesParser
 from email.utils import formatdate, getaddresses, make_msgid, parsedate_to_datetime
 from typing import Any
 
-from . import htmltext
+from . import attachments, htmltext
 from .config import Account
 from .errors import MailError
 
@@ -137,21 +137,6 @@ def body_text(msg: EmailMessage) -> Body:
     return Body("", "none")
 
 
-def attachments(msg: EmailMessage) -> list[dict[str, Any]]:
-    result = []
-    for part in msg.iter_attachments():
-        payload = part.get_payload(decode=True)
-        size = len(payload) if isinstance(payload, bytes) else 0
-        result.append(
-            {
-                "filename": part.get_filename() or "(без имени)",
-                "content_type": part.get_content_type(),
-                "size_kb": round(size / 1024, 1),
-            }
-        )
-    return result
-
-
 def fence_untrusted(text: str) -> str:
     """Обрамляет текст отправителя маркерами со случайным суффиксом: подделать закрывающий
     маркер изнутри письма нельзя, потому что суффикс заранее неизвестен."""
@@ -171,7 +156,7 @@ def message_to_dict(msg: EmailMessage, *, max_chars: int) -> dict[str, Any]:
             "body": fence_untrusted(body.text[:max_chars]),
             "body_format": body.source,
             "truncated": len(body.text) > max_chars,
-            "attachments": attachments(msg),
+            "attachments": attachments.describe(msg),
         }
     )
     if body.hidden_chars:
@@ -254,6 +239,7 @@ def build_message(
     bcc: list[str] | None = None,
     reply_to: EmailMessage | None = None,
     include_quote: bool = True,
+    files: list[attachments.Outgoing] | None = None,
 ) -> EmailMessage:
     if not to:
         raise MailError("Нужен хотя бы один получатель (to)")
@@ -285,7 +271,19 @@ def build_message(
     text += "\n"
     # кириллица → base64: иначе policy выберет «8bit», а он без 8BITMIME формально невалиден
     msg.set_content(text, cte=None if text.isascii() else "base64")
+    for f in files or []:
+        msg.add_attachment(f.data, maintype=f.maintype, subtype=f.subtype, filename=f.filename)
     return msg
+
+
+def envelope_recipients(msg: EmailMessage) -> list[str]:
+    """Голые адреса из To, Cc и Bcc — кому письмо уйдёт на самом деле."""
+    return [
+        address.addr_spec
+        for name in ("To", "Cc", "Bcc")
+        for value in msg.get_all(name, [])
+        for address in value.addresses
+    ]
 
 
 def to_bytes(msg: EmailMessage) -> bytes:
