@@ -167,8 +167,6 @@ def _parse_account(name: str, raw: dict[str, Any]) -> Account:
         raise ConfigError(f"{where}: api = \"gmail\" работает только с auth = \"oauth\" через Google")
     if api == "graph" and (auth != "oauth" or oauth_provider != "microsoft"):
         raise ConfigError(f"{where}: api = \"graph\" работает только с auth = \"oauth\" через Microsoft")
-    if api != "imap":  # TODO(next commit): бэкенды Gmail API и Graph
-        raise ConfigError(f"{where}: api = {api!r} ещё не готов, пока доступен только \"imap\"")
 
     allowed = raw.get("allowed_recipients", [])
     if not isinstance(allowed, list) or not all(isinstance(a, str) and "@" in a for a in allowed):
@@ -277,6 +275,7 @@ auth = "oauth"                # oauth | password (пароль приложен�
 display_name = "Имя Фамилия"
 aliases = ["основная", "личная", "personal"]
 # read_only = true            # запретить отправку, черновики, пометки и перемещение
+# api = "gmail"               # imap (по умолчанию) | gmail | graph; API — только с auth = "oauth"
 # confirm_send = "auto"       # auto | always | never — подтверждать отправку диалогом
 
 [accounts.student]

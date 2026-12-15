@@ -35,7 +35,7 @@ class Query:
 @dataclass
 class SendResult:
     refused: dict[str, str] = field(default_factory=dict)  # адрес → причина отказа
-    saved_to: str | None = None  # куда мы сами положили копию (если сервер не делает это сам)
+    saved_to: str | None = None  # папка, где лежит копия отправленного (кто бы её туда ни положил)
     warning: str | None = None
 
 

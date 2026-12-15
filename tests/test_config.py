@@ -64,3 +64,34 @@ imap_security = "none"
 def test_validation_messages(tmp_path, snippet, message):
     with pytest.raises(ConfigError, match=message):
         load_config(write(tmp_path, snippet))
+
+
+@pytest.mark.parametrize(
+    ("account", "error"),
+    [
+        ('provider = "gmail"\nauth = "password"\napi = "gmail"', "только с auth"),
+        ('provider = "microsoft"\nauth = "oauth"\napi = "gmail"', "через Google"),
+        ('provider = "gmail"\nauth = "oauth"\napi = "graph"', "через Microsoft"),
+        ('provider = "gmail"\nauth = "oauth"\napi = "pop3"', "imap | gmail | graph"),
+        ('provider = "gmail"\nallowed_recipients = ["uni.edu"]', "@"),
+        ('provider = "gmail"\nconfirm_send = "sometimes"', "confirm_send"),
+    ],
+)
+def test_api_and_sending_rules_are_validated(tmp_path, account, error):
+    with pytest.raises(ConfigError, match=error):
+        load_config(write(tmp_path, f'[accounts.a]\nemail = "a@b.c"\n{account}\n'))
+
+
+def test_api_and_sending_rules_are_loaded(tmp_path):
+    cfg = load_config(write(tmp_path, """
+[accounts.work]
+email = "me@contoso.com"
+provider = "microsoft"
+auth = "oauth"
+api = "graph"
+allowed_recipients = ["@Contoso.com", "Boss@Fabrikam.com"]
+confirm_send = "always"
+"""))
+    acc = cfg.accounts["work"]
+    assert (acc.api, acc.confirm_send) == ("graph", "always")
+    assert acc.allowed_recipients == ("@contoso.com", "boss@fabrikam.com")

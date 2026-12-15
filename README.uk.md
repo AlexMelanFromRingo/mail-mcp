@@ -132,7 +132,42 @@
 а його часто вимикають для всього тенанта чи скриньки (`SmtpClientAuthenticationDisabled`), в
 університетах — майже завжди. Увімкнути може лише адміністратор:
 `Set-CASMailbox -Identity <адреса> -SmtpClientAuthenticationDisabled $false`.
-Доти використовуй `save_draft` і надсилай з Outlook сам.
+Доти перемкни скриньку на `api = "graph"` (нижче) або використовуй `save_draft` і надсилай з Outlook сам.
+</details>
+
+<details>
+<summary><b>Gmail API або Microsoft Graph замість IMAP</b>: вужчі права, надсилання без SMTP AUTH</summary>
+
+> Реалізовано й перевірено на підроблених серверах, але ще не на справжніх скриньках. Звіти вітаються.
+
+За замовчуванням скринька читається по IMAP, а листи йдуть по SMTP. Обліковий запис з OAuth може натомість
+працювати через API провайдера:
+
+```toml
+[accounts.main]
+provider = "gmail"
+auth = "oauth"
+api = "gmail"       # Gmail API
+
+[accounts.work]
+provider = "microsoft"
+auth = "oauth"
+api = "graph"       # Microsoft Graph
+```
+
+- **Вужчий доступ.** Для IMAP Google дає лише повний scope `https://mail.google.com/`. Обліковий запис на
+  Gmail API просить `gmail.modify`, який нічого не може видалити назавжди, а з `read_only` — `gmail.readonly`.
+  Graph просить `Mail.ReadWrite` і `Mail.Send`, а з `read_only` — лише `Mail.Read`.
+- **Надсилання без SMTP AUTH.** Graph надсилає через `/me/sendMail`, тож вимкнений у тенанті SMTP AUTH
+  не заважає.
+- **Налаштування.** Google: досить Gmail API, який ти ввімкнув для OAuth. Microsoft: у реєстрації
+  застосунку додай **Microsoft Graph → Delegated** дозволи `Mail.ReadWrite` і `Mail.Send` (або `Mail.Read`).
+- **Увійди знову** після зміни `api` чи `read_only`: права інші, і `mail-mcp accounts` показує, що
+  скриньці потрібен вхід, доки ти цього не зробиш.
+
+У таких скриньок id листів — рядки, і під час перенесення вони не змінюються. Мітки Gmail видно як теки,
+а архів знімає мітку «Вхідні». Graph приймає лист приблизно до 4 МБ за один запит, тож великі вкладення
+надсилай зі скриньки на IMAP/SMTP.
 </details>
 
 <details>
@@ -171,8 +206,9 @@ sequenceDiagram
     M-->>C: надіслано: кому, тема
 ```
 
-- **Один транспорт.** З усіма провайдерами сервер працює по IMAP і SMTP. OAuth-токени передаються
-  через вхід `XOAUTH2`, тож Gmail, Microsoft 365 і сервер університету відрізняються лише налаштуваннями.
+- **Один інтерфейс, три транспорти.** За замовчуванням з усіма провайдерами сервер працює по IMAP і SMTP,
+  а OAuth-токени передаються через вхід `XOAUTH2`, тож Gmail, Microsoft 365 і сервер університету
+  відрізняються лише налаштуваннями. Облікові записи з OAuth можна перемкнути на Gmail API чи Microsoft Graph через `api`.
 - **Сувора маршрутизація.** Скринька знаходиться лише за точною назвою, псевдонімом чи адресою
   (без урахування регістру). Якщо скриньку не вказано, читання йде з `default`, а надсилання — ніколи.
 - **`"all"` опитує всі скриньки паралельно.** Скринька, що зламалася, потрапляє в `errors`,
@@ -288,7 +324,7 @@ src/mail_mcp/
 ├── config.py       accounts.toml, пресети провайдерів
 ├── credentials.py  зберігання секретів, OAuth Google і Microsoft
 ├── router.py       яку скриньку мав на увазі Claude
-├── backends/       спільний інтерфейс скриньки; реалізація на IMAP + SMTP
+├── backends/       спільний інтерфейс скриньки: IMAP + SMTP, Gmail API, Microsoft Graph
 ├── imap.py         теки, пошук, читання, прапорці, перенесення
 ├── smtp.py         надсилання
 ├── compose.py      розбір вхідних, збирання відповідей

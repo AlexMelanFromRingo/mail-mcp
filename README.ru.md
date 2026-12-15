@@ -132,7 +132,42 @@
 а его часто выключают для всего тенанта или ящика (`SmtpClientAuthenticationDisabled`), в вузах —
 почти всегда. Включить может только администратор:
 `Set-CASMailbox -Identity <адрес> -SmtpClientAuthenticationDisabled $false`.
-До тех пор используй `save_draft` и отправляй из Outlook сам.
+До тех пор переключи ящик на `api = "graph"` (ниже) или используй `save_draft` и отправляй из Outlook сам.
+</details>
+
+<details>
+<summary><b>Gmail API или Microsoft Graph вместо IMAP</b>: уже права, отправка без SMTP AUTH</summary>
+
+> Реализовано и проверено на поддельных серверах, но ещё не на настоящих ящиках. Отчёты приветствуются.
+
+По умолчанию ящик читается по IMAP, а письма уходят по SMTP. Аккаунт с OAuth может вместо этого
+работать через API провайдера:
+
+```toml
+[accounts.main]
+provider = "gmail"
+auth = "oauth"
+api = "gmail"       # Gmail API
+
+[accounts.work]
+provider = "microsoft"
+auth = "oauth"
+api = "graph"       # Microsoft Graph
+```
+
+- **Уже доступ.** Для IMAP Google даёт только полный scope `https://mail.google.com/`. Аккаунт на Gmail API
+  просит `gmail.modify`, который ничего не может удалить безвозвратно, а с `read_only` — `gmail.readonly`.
+  Graph просит `Mail.ReadWrite` и `Mail.Send`, а с `read_only` — только `Mail.Read`.
+- **Отправка без SMTP AUTH.** Graph отправляет через `/me/sendMail`, поэтому выключенный в тенанте
+  SMTP AUTH не мешает.
+- **Настройка.** Google: хватает Gmail API, который ты включил для OAuth. Microsoft: в регистрации
+  приложения добавь **Microsoft Graph → Delegated** разрешения `Mail.ReadWrite` и `Mail.Send` (или `Mail.Read`).
+- **Войди заново** после смены `api` или `read_only`: права другие, и `mail-mcp accounts` показывает,
+  что ящику нужен вход, пока ты этого не сделаешь.
+
+У таких ящиков id писем — строки, и при переносе они не меняются. Ярлыки Gmail видны как папки, а архив
+снимает ярлык «Входящие». Graph принимает письмо примерно до 4 МБ за один запрос, так что большие
+вложения отправляй с IMAP/SMTP-ящика.
 </details>
 
 <details>
@@ -171,8 +206,9 @@ sequenceDiagram
     M-->>C: отправлено: кому, тема
 ```
 
-- **Один транспорт.** Со всеми провайдерами сервер говорит по IMAP и SMTP. OAuth-токены передаются
-  через вход `XOAUTH2`, поэтому Gmail, Microsoft 365 и сервер вуза отличаются только настройками.
+- **Один интерфейс, три транспорта.** По умолчанию со всеми провайдерами сервер говорит по IMAP и SMTP,
+  а OAuth-токены передаются через вход `XOAUTH2`, поэтому Gmail, Microsoft 365 и сервер вуза отличаются
+  только настройками. Аккаунты с OAuth можно переключить на Gmail API или Microsoft Graph через `api`.
 - **Строгая маршрутизация.** Ящик находится только по точному имени, алиасу или адресу
   (без учёта регистра, «ё» = «е»). Если ящик не указан, чтение идёт из `default`, а отправка — никогда.
 - **`"all"` опрашивает все ящики параллельно.** Сломавшийся ящик попадает в `errors`,
@@ -289,7 +325,7 @@ src/mail_mcp/
 ├── config.py       accounts.toml, пресеты провайдеров
 ├── credentials.py  хранение секретов, OAuth Google и Microsoft
 ├── router.py       какой ящик имел в виду Claude
-├── backends/       общий интерфейс ящика; реализация на IMAP + SMTP
+├── backends/       общий интерфейс ящика: IMAP + SMTP, Gmail API, Microsoft Graph
 ├── imap.py         папки, поиск, чтение, флаги, перенос
 ├── smtp.py         отправка
 ├── compose.py      разбор входящих, сборка ответов

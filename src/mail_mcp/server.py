@@ -43,6 +43,8 @@ Mail router: several mailboxes (Gmail, Google Workspace, Microsoft 365, any IMAP
 - search_emails / list_folders accept account="all" to look at every mailbox at once.
 - A uid is only meaningful together with the account AND folder it came from. Always pass both
   back unchanged to read_email, read_attachment, mark_emails, move_emails and reply_to_uid.
+  IMAP uids are numbers and change when a message is moved; Gmail API and Microsoft Graph ids are
+  strings — pass them as strings.
 - Folders: use "inbox", "sent", "drafts", "spam", "trash", "all", "starred", "archive" — they are
   mapped to the provider's real (often localized) names. Other names: take them from list_folders.
 - Gmail accounts accept Gmail search syntax in `query` (from:, has:attachment, newer_than:7d, label:…).

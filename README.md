@@ -130,7 +130,41 @@ Many university tenants require admin consent for third-party apps.
 disabled for the whole tenant or the mailbox (`SmtpClientAuthenticationDisabled`), at universities
 almost always. Only an administrator can turn it on:
 `Set-CASMailbox -Identity <address> -SmtpClientAuthenticationDisabled $false`.
-Until then, use `save_draft` and send from Outlook yourself.
+Until then, switch the account to `api = "graph"` (below) or use `save_draft` and send from Outlook yourself.
+</details>
+
+<details>
+<summary><b>Gmail API or Microsoft Graph instead of IMAP</b>: narrower permissions, sending without SMTP AUTH</summary>
+
+> Implemented and tested against fake servers, not yet against real accounts. Reports are welcome.
+
+By default a mailbox is read over IMAP and written over SMTP. An OAuth account can use the provider's own API instead:
+
+```toml
+[accounts.main]
+provider = "gmail"
+auth = "oauth"
+api = "gmail"       # Gmail API
+
+[accounts.work]
+provider = "microsoft"
+auth = "oauth"
+api = "graph"       # Microsoft Graph
+```
+
+- **Narrower access.** For IMAP, Google only offers the full `https://mail.google.com/` scope. A Gmail API
+  account asks for `gmail.modify`, which cannot delete anything permanently, and a `read_only` one for
+  `gmail.readonly`. Graph asks for `Mail.ReadWrite` and `Mail.Send`, or only `Mail.Read` when `read_only`.
+- **Sending without SMTP AUTH.** Graph sends through `/me/sendMail`, so a tenant that disabled SMTP AUTH
+  is no obstacle.
+- **Setup.** Google: the Gmail API you enabled for OAuth is enough. Microsoft: in the app registration add
+  **Microsoft Graph → Delegated** permissions `Mail.ReadWrite` and `Mail.Send` (or `Mail.Read`).
+- **Sign in again** after changing `api` or `read_only`: the permissions differ, and `mail-mcp accounts`
+  marks the mailbox as needing a login until you do.
+
+On these accounts message ids are strings and survive moves. Gmail labels appear as folders, and archiving
+removes the Inbox label. Graph takes a message of up to about 4 MB in one request, so send large
+attachments from an IMAP/SMTP account.
 </details>
 
 <details>
@@ -169,8 +203,9 @@ sequenceDiagram
     M-->>C: sent: to, subject
 ```
 
-- **One transport.** Every provider is spoken to over IMAP and SMTP. OAuth tokens go in through
-  the `XOAUTH2` login, so Gmail, Microsoft 365 and a university server differ only in configuration.
+- **One interface, three transports.** By default every provider is spoken to over IMAP and SMTP, with
+  OAuth tokens going in through the `XOAUTH2` login, so Gmail, Microsoft 365 and a university server differ
+  only in configuration. OAuth accounts can switch to the Gmail API or Microsoft Graph with `api`.
 - **Strict routing.** A mailbox matches only by its exact name, alias or address (case-insensitive).
   With no mailbox given, reading falls back to `default`. Sending never does.
 - **`"all"` fans out** to every mailbox in parallel. A mailbox that fails shows up in `errors`
@@ -286,7 +321,7 @@ src/mail_mcp/
 ├── config.py       accounts.toml, provider presets
 ├── credentials.py  secret storage, Google and Microsoft OAuth
 ├── router.py       which mailbox Claude meant
-├── backends/       one mailbox interface; IMAP + SMTP implementation
+├── backends/       one mailbox interface: IMAP + SMTP, Gmail API, Microsoft Graph
 ├── imap.py         folders, search, fetch, flags, move
 ├── smtp.py         sending
 ├── compose.py      parsing incoming mail, building replies
