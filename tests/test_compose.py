@@ -174,6 +174,10 @@ def test_relative_font_size_inside_zero_font_stays_hidden():
         "<style>.X{display:none}</style><p class=x>{}</p>",  # в quirks-режиме совпадает
         '<div style="background-image:url(white.png)"><span style="color:#fff">{}</span></div>',
         "<style>.x{display:none} @supports (x:y){.x{display:block}}</style><p class=x>{}</p>",
+        # «комментарий» внутри строки не должен съедать следующие объявления
+        '<p style=\'font-family:"/*";display:none\'>{}</p>',
+        "<style>.x{content:'/*';display:none}</style><p class=x>{}</p>",
+        '<p style=\'font-family:"a\\";display:block";display:none\'>{}</p>',
     ],
 )
 def test_css_tricks_do_not_hide_text_from_the_filter(hidden):

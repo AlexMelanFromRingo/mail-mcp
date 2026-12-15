@@ -261,10 +261,14 @@ def _split_top(value: str, sep: str | None = None) -> list[str]:
     """Разбивает по пробелам (или sep) вне скобок и кавычек."""
     parts: list[str] = []
     current: list[str] = []
-    depth, quote = 0, ""
+    depth, quote, escaped = 0, "", False
     for ch in value:
-        if quote:
-            quote = "" if ch == quote else quote
+        if escaped:
+            escaped = False
+        elif ch == "\\":
+            escaped = True
+        elif quote:
+            quote = "" if ch in (quote, "\n") else quote
         elif ch in "\"'":
             quote = ch
         elif ch == "(":
@@ -333,7 +337,32 @@ def _expand(prop: str, value: str) -> list[tuple[str, str]]:
     return [(prop, value)]
 
 
-_COMMENT = re.compile(r"/\*.*?(?:\*/|$)", re.DOTALL)  # незакрытый комментарий тянется до конца
+def _strip_comments(text: str) -> str:
+    """Убирает /* … */ вне строк: `font-family:"/*"; display:none` — это строка, а не комментарий.
+    Незакрытый комментарий тянется до конца, перевод строки обрывает строку (как в токенизаторе CSS)."""
+    out: list[str] = []
+    i, n, quote = 0, len(text), ""
+    while i < n:
+        ch = text[i]
+        if ch == "\\" and i + 1 < n:
+            out.append(text[i : i + 2])
+            i += 2
+            continue
+        if quote:
+            if ch == quote or ch == "\n":
+                quote = ""
+        elif ch in "\"'":
+            quote = ch
+        elif text.startswith("/*", i):
+            end = text.find("*/", i + 2)
+            out.append(" ")
+            i = n if end == -1 else end + 2
+            continue
+        out.append(ch)
+        i += 1
+    return "".join(out)
+
+
 _CSS_ESCAPE = re.compile(r"\\(?:([0-9a-fA-F]{1,6})[ \t\n\r\f]?|(.))", re.DOTALL)
 
 
@@ -352,7 +381,7 @@ def _css_unescape(text: str) -> str:
 def declarations(text: str) -> list[tuple[str, str, bool]]:
     """`a: b !important; …` → [(свойство, значение, important)], шорткаты развёрнуты."""
     result: list[tuple[str, str, bool]] = []
-    for decl in _split_top(_COMMENT.sub(" ", text), ";"):
+    for decl in _split_top(_strip_comments(text), ";"):
         if ":" not in decl:
             continue
         prop, value = (_css_unescape(s).strip() for s in decl.split(":", 1))
@@ -755,7 +784,7 @@ class _Stylesheet:
                 self._walk(css, certain and applies is True)
 
     def _walk(self, css: str, certain: bool) -> None:
-        css = _COMMENT.sub(" ", css)
+        css = _strip_comments(css)
         css = re.sub(r"@(?:import|charset|namespace)[^;{]*;", "", css, flags=re.IGNORECASE)
         i = 0
         while (brace := css.find("{", i)) != -1:
