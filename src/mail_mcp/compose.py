@@ -122,20 +122,18 @@ def body_text(msg: EmailMessage) -> Body:
     """Текст, который увидел бы человек.
 
     HTML важнее text/plain: Gmail показывает HTML, а plain-часть никто не видит — если они
-    расходятся, именно в plain удобно спрятать инструкцию для модели. Plain берётся, когда
-    HTML нет или в нём нет видимого текста.
+    расходятся, именно в plain удобно спрятать инструкцию для модели. Поэтому plain берётся,
+    только когда HTML нет или в нём нет никакого текста (письмо-картинка). Если же весь текст
+    HTML спрятан, это и есть ответ: пустое тело и счётчик скрытого, а не откат на plain.
     """
-    for kind in ("html", "plain"):
-        part = msg.get_body(preferencelist=(kind,))
-        if part is None:
-            continue
-        raw = _part_text(part)  # type: ignore[arg-type]
-        if part.get_content_type() == "text/html":
-            converted = htmltext.html_to_text(raw)
-            if converted.text:
-                return Body(converted.text, "html", converted.hidden_chars)
-        elif raw.strip():
-            return Body(raw.strip(), "plain")
+    html_part = msg.get_body(preferencelist=("html",))
+    if html_part is not None:
+        converted = htmltext.html_to_text(_part_text(html_part))  # type: ignore[arg-type]
+        if converted.text or converted.hidden_chars:
+            return Body(converted.text, "html", converted.hidden_chars)
+    plain_part = msg.get_body(preferencelist=("plain",))
+    if plain_part is not None and (raw := _part_text(plain_part).strip()):  # type: ignore[arg-type]
+        return Body(raw, "plain" if html_part is None else "plain_for_image_only_html")
     return Body("", "none")
 
 

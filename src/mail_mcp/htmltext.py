@@ -1,168 +1,1081 @@
 """HTML письма → текст, который видит человек: невидимое вырезается.
 
-Скрытый текст — основной канал indirect prompt injection в почтовых агентах: человек в Gmail
-его не видит, а модель получила бы. Вырезаем то, что браузер не показал бы:
-display:none, visibility:hidden, opacity:0, font-size 0–1px, нулевая высота с overflow:hidden,
-mso-hide:all, атрибут hidden и текст цвета фона (белое на белом). Стили наследуются по дереву,
-поэтому скрытый родитель скрывает всё внутри, включая незакрытые теги.
+Скрытый текст — основной канал indirect prompt injection в почтовых агентах: человек его не видит,
+а модель получила бы. Поэтому здесь маленький «движок отрисовки»:
 
-Эвристика сознательно перестраховывается: лучше потерять кусок рекламной вёрстки,
-чем передать модели невидимую инструкцию. Сколько символов вырезано — сообщается отдельно.
+* каскад CSS: inline-стили и правила из <style> с настоящими селекторами (классы, id, атрибуты,
+  комбинаторы, :not/:nth-child…), !important, специфичность, порядок; @media оценивается для окна
+  настольного клиента; custom properties (var), calc/min/max/clamp, шорткаты font и background;
+* наследуемые вычисляемые свойства: размер шрифта, цвет текста, visibility;
+* видимость: display, visibility, контраст текста с фоном (альфа, hsl, именованные цвета,
+  градиенты), opacity по цепочке предков, filter:opacity, zoom, сдвиг за экран, transform, clip,
+  clip-path, нулевые размеры с overflow:hidden, атрибут hidden, закрытые <details> и <dialog>,
+  элементы, которые браузер не рисует (noembed, iframe, template…).
+
+Ошибаться выгоднее в сторону «скрыть»: потерянный кусок рекламной вёрстки дешевле невидимой
+инструкции в контексте модели. Правило, применимость которого проверить нельзя (:last-child, :has…),
+может только скрывать — никогда не «раскрывает» спрятанное. Сколько символов вырезано, сообщается
+отдельно (hidden_chars).
 """
 
 from __future__ import annotations
 
+import ast
+import colorsys
+import functools
+import operator
 import re
-from dataclasses import dataclass
+from collections import defaultdict
+from collections.abc import Callable, Iterator
+from dataclasses import dataclass, field
 from html.parser import HTMLParser
+
+VIEWPORT_W = 1000.0  # окно настольного почтового клиента, для @media и vw
+VIEWPORT_H = 800.0
+DEFAULT_FONT_PX = 16.0
+MIN_FONT_PX = 3.0  # мельче не читается
+MIN_CONTRAST = 1.4  # контраст по WCAG; #fefefe на белом ≈ 1.01, светло-серый #ccc ≈ 1.6
+MIN_OPACITY = 0.1
+FAR_PX = 1000.0  # дальше этого сдвиг уводит текст за экран
 
 _BLOCK = {
     "p", "div", "tr", "li", "ul", "ol", "table", "blockquote", "section", "article",
-    "header", "footer", "h1", "h2", "h3", "h4", "h5", "h6", "hr",
+    "header", "footer", "h1", "h2", "h3", "h4", "h5", "h6", "hr", "summary", "details",
 }
-_NOT_CONTENT = {"script", "style", "head", "title", "noscript", "template"}  # не атака, просто не текст
 _VOID = {"br", "img", "hr", "meta", "link", "input", "area", "base", "col", "embed", "source", "track", "wbr", "param"}
+_UNCOUNTED = {"script", "style", "title"}  # не текст письма вовсе — в hidden_chars не считаем
+# браузер не рисует их содержимое; если там текст — это подозрительно, считаем как скрытое
+_NOT_RENDERED = {
+    "head", "noscript", "template", "noembed", "noframes", "iframe", "object", "applet",
+    "audio", "video", "canvas", "svg", "math", "select", "datalist", "rp",
+} | _UNCOUNTED
 
-_NAMED = {"white": "#ffffff", "black": "#000000", "transparent": "transparent"}
-_SIZE = re.compile(r"^(-?[\d.]+)\s*(px|pt|em|rem|%)?$")
-_RGB = re.compile(r"^rgba?\((\d+),(\d+),(\d+)(?:,([\d.]+))?\)$")
-_HEX_IN = re.compile(r"#[0-9a-f]{3}(?:[0-9a-f]{3})?\b")
+RGBA = tuple[float, float, float, float]
+
+_NAMED_HEX = (
+    "aliceblue f0f8ff antiquewhite faebd7 aqua 00ffff aquamarine 7fffd4 azure f0ffff beige f5f5dc "
+    "bisque ffe4c4 black 000000 blanchedalmond ffebcd blue 0000ff blueviolet 8a2be2 brown a52a2a "
+    "burlywood deb887 cadetblue 5f9ea0 chartreuse 7fff00 chocolate d2691e coral ff7f50 "
+    "cornflowerblue 6495ed cornsilk fff8dc crimson dc143c cyan 00ffff darkblue 00008b darkcyan 008b8b "
+    "darkgoldenrod b8860b darkgray a9a9a9 darkgreen 006400 darkgrey a9a9a9 darkkhaki bdb76b "
+    "darkmagenta 8b008b darkolivegreen 556b2f darkorange ff8c00 darkorchid 9932cc darkred 8b0000 "
+    "darksalmon e9967a darkseagreen 8fbc8f darkslateblue 483d8b darkslategray 2f4f4f "
+    "darkslategrey 2f4f4f darkturquoise 00ced1 darkviolet 9400d3 deeppink ff1493 deepskyblue 00bfff "
+    "dimgray 696969 dimgrey 696969 dodgerblue 1e90ff firebrick b22222 floralwhite fffaf0 "
+    "forestgreen 228b22 fuchsia ff00ff gainsboro dcdcdc ghostwhite f8f8ff gold ffd700 "
+    "goldenrod daa520 gray 808080 green 008000 greenyellow adff2f grey 808080 honeydew f0fff0 "
+    "hotpink ff69b4 indianred cd5c5c indigo 4b0082 ivory fffff0 khaki f0e68c lavender e6e6fa "
+    "lavenderblush fff0f5 lawngreen 7cfc00 lemonchiffon fffacd lightblue add8e6 lightcoral f08080 "
+    "lightcyan e0ffff lightgoldenrodyellow fafad2 lightgray d3d3d3 lightgreen 90ee90 "
+    "lightgrey d3d3d3 lightpink ffb6c1 lightsalmon ffa07a lightseagreen 20b2aa lightskyblue 87cefa "
+    "lightslategray 778899 lightslategrey 778899 lightsteelblue b0c4de lightyellow ffffe0 "
+    "lime 00ff00 limegreen 32cd32 linen faf0e6 magenta ff00ff maroon 800000 "
+    "mediumaquamarine 66cdaa mediumblue 0000cd mediumorchid ba55d3 mediumpurple 9370db "
+    "mediumseagreen 3cb371 mediumslateblue 7b68ee mediumspringgreen 00fa9a mediumturquoise 48d1cc "
+    "mediumvioletred c71585 midnightblue 191970 mintcream f5fffa mistyrose ffe4e1 moccasin ffe4b5 "
+    "navajowhite ffdead navy 000080 oldlace fdf5e6 olive 808000 olivedrab 6b8e23 orange ffa500 "
+    "orangered ff4500 orchid da70d6 palegoldenrod eee8aa palegreen 98fb98 paleturquoise afeeee "
+    "palevioletred db7093 papayawhip ffefd5 peachpuff ffdab9 peru cd853f pink ffc0cb plum dda0dd "
+    "powderblue b0e0e6 purple 800080 rebeccapurple 663399 red ff0000 rosybrown bc8f8f "
+    "royalblue 4169e1 saddlebrown 8b4513 salmon fa8072 sandybrown f4a460 seagreen 2e8b57 "
+    "seashell fff5ee sienna a0522d silver c0c0c0 skyblue 87ceeb slateblue 6a5acd slategray 708090 "
+    "slategrey 708090 snow fffafa springgreen 00ff7f steelblue 4682b4 tan d2b48c teal 008080 "
+    "thistle d8bfd8 tomato ff6347 turquoise 40e0d0 violet ee82ee wheat f5deb3 white ffffff "
+    "whitesmoke f5f5f5 yellow ffff00 yellowgreen 9acd32 canvas ffffff canvastext 000000 "
+    "window ffffff windowtext 000000"
+).split()
+_NAMED: dict[str, RGBA] = {
+    name: (int(h[0:2], 16), int(h[2:4], 16), int(h[4:6], 16), 1.0)
+    for name, h in zip(_NAMED_HEX[::2], _NAMED_HEX[1::2], strict=True)
+}
+_WHITE: RGBA = (255, 255, 255, 1.0)
+_BLACK: RGBA = (0, 0, 0, 1.0)
+
+_FONT_KEYWORDS = {
+    "xx-small": 9.0, "x-small": 10.0, "small": 13.0, "medium": 16.0, "large": 18.0,
+    "x-large": 24.0, "xx-large": 32.0, "xxx-large": 48.0,
+}
+_FONT_TAG_SIZES = {"1": 10.0, "2": 13.0, "3": 16.0, "4": 18.0, "5": 24.0, "6": 32.0, "7": 48.0}
+_RESET = {"inherit", "initial", "unset", "revert", "revert-layer"}
+
+# ---------------------------------------------------------------- цвета
 
 
-def _color(value: str | None) -> str | None:
-    """Нормализует цвет к #rrggbb / 'transparent'; неизвестное → None (сравнивать не будем)."""
+def _num(token: str, scale: float) -> float:
+    token = token.strip()
+    if token.endswith("%"):
+        return float(token[:-1]) * scale / 100
+    return float(token)
+
+
+def parse_color(value: str | None) -> RGBA | None:
+    """CSS-цвет → (r, g, b, alpha); непонятное → None."""
     if not value:
         return None
-    v = value.strip().lower().replace(" ", "").replace("!important", "")
+    v = value.strip().lower()
+    if v == "transparent":
+        return (0, 0, 0, 0.0)
     if v in _NAMED:
         return _NAMED[v]
-    if m := _RGB.match(v):
-        r, g, b, alpha = m.groups()
-        if alpha is not None and float(alpha) == 0:
-            return "transparent"
-        return "#{:02x}{:02x}{:02x}".format(int(r), int(g), int(b))
-    if re.fullmatch(r"#[0-9a-f]{3}", v):
-        return "#" + "".join(c * 2 for c in v[1:])
-    if re.fullmatch(r"#[0-9a-f]{6}", v):
-        return v
-    return None
+    hexpart = v[1:] if v.startswith("#") else v if re.fullmatch(r"[0-9a-f]{6}", v) else None
+    if hexpart is not None:
+        if not re.fullmatch(r"[0-9a-f]+", hexpart) or len(hexpart) not in (3, 4, 6, 8):
+            return None
+        if len(hexpart) in (3, 4):
+            hexpart = "".join(c * 2 for c in hexpart)
+        alpha = int(hexpart[6:8], 16) / 255 if len(hexpart) == 8 else 1.0
+        return (int(hexpart[0:2], 16), int(hexpart[2:4], 16), int(hexpart[4:6], 16), alpha)
+    m = re.fullmatch(r"(rgba?|hsla?)\((.*)\)", v)
+    if not m:
+        return None
+    parts = [p for p in re.split(r"[\s,/]+", m.group(2).strip()) if p]
+    if len(parts) not in (3, 4):
+        return None
+    try:
+        alpha = _num(parts[3], 1.0) if len(parts) == 4 else 1.0
+        if m.group(1).startswith("rgb"):
+            r, g, b = (_num(p, 255.0) for p in parts[:3])
+        else:
+            hue = parts[0]
+            if hue.endswith("turn"):
+                h = float(hue[:-4])
+            elif hue.endswith("rad"):
+                h = float(hue[:-3]) / 6.283185307179586
+            else:
+                h = float(hue.removesuffix("deg")) / 360
+            s, light = (_num(p, 1.0) if p.endswith("%") else float(p) / 100 for p in parts[1:3])
+            r, g, b = (c * 255 for c in colorsys.hls_to_rgb(h % 1, min(max(light, 0), 1), min(max(s, 0), 1)))
+    except ValueError:
+        return None
+
+    def clamp(x: float, hi: float) -> float:
+        return min(max(x, 0.0), hi)
+
+    return (clamp(r, 255), clamp(g, 255), clamp(b, 255), clamp(alpha, 1.0))
 
 
-def _background(value: str | None) -> str | None:
-    """Цвет из `background: #fff url(x) no-repeat`; без явного цвета фон считаем неизвестным."""
+def _luminance(c: RGBA) -> float:
+    def channel(x: float) -> float:
+        x /= 255
+        return x / 12.92 if x <= 0.03928 else ((x + 0.055) / 1.055) ** 2.4
+
+    return 0.2126 * channel(c[0]) + 0.7152 * channel(c[1]) + 0.0722 * channel(c[2])
+
+
+def _contrast(a: RGBA, b: RGBA) -> float:
+    la, lb = _luminance(a), _luminance(b)
+    return (max(la, lb) + 0.05) / (min(la, lb) + 0.05)
+
+
+def _over(fg: RGBA, bg: RGBA) -> RGBA:
+    a = fg[3]
+    return (fg[0] * a + bg[0] * (1 - a), fg[1] * a + bg[1] * (1 - a), fg[2] * a + bg[2] * (1 - a), 1.0)
+
+
+# ---------------------------------------------------------------- длины и calc()
+
+_LENGTH = re.compile(r"(-?(?:\d+\.?\d*|\.\d+))(px|pt|pc|in|cm|mm|q|em|rem|ex|ch|vw|vh|vmin|vmax|lh|rlh|%)?")
+
+
+def _px(n: float, unit: str | None, em: float, percent_of: float | None) -> float | None:
+    if unit == "%":
+        return None if percent_of is None else n * percent_of / 100
+    factor = {
+        None: 1.0, "px": 1.0, "pt": 96 / 72, "pc": 16.0, "in": 96.0, "cm": 96 / 2.54, "mm": 96 / 25.4,
+        "q": 96 / 101.6, "em": em, "rem": DEFAULT_FONT_PX, "ex": em / 2, "ch": em / 2,
+        "vw": VIEWPORT_W / 100, "vh": VIEWPORT_H / 100, "vmin": min(VIEWPORT_W, VIEWPORT_H) / 100,
+        "vmax": max(VIEWPORT_W, VIEWPORT_H) / 100, "lh": em * 1.2, "rlh": DEFAULT_FONT_PX * 1.2,
+    }[unit]
+    return n * factor
+
+
+_BINOPS: dict[type, Callable[[float, float], float]] = {
+    ast.Add: operator.add, ast.Sub: operator.sub, ast.Mult: operator.mul, ast.Div: operator.truediv,
+}
+_FUNCS: dict[str, Callable[..., float]] = {
+    "min": min, "max": max, "clamp": lambda lo, v, hi: max(lo, min(v, hi)),
+}
+
+
+def _eval(node: ast.AST) -> float:
+    """Только арифметика и min/max/clamp — eval() здесь нет."""
+    if isinstance(node, ast.Constant) and isinstance(node.value, (int, float)):
+        return float(node.value)
+    if isinstance(node, ast.BinOp) and type(node.op) in _BINOPS:
+        return _BINOPS[type(node.op)](_eval(node.left), _eval(node.right))
+    if isinstance(node, ast.UnaryOp) and isinstance(node.op, (ast.USub, ast.UAdd)):
+        value = _eval(node.operand)
+        return -value if isinstance(node.op, ast.USub) else value
+    if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id in _FUNCS and not node.keywords:
+        return _FUNCS[node.func.id](*(_eval(a) for a in node.args))
+    raise ValueError("unsupported")
+
+
+def _length(value: str | None, em: float, percent_of: float | None = None) -> float | None:
+    """Длина в px. calc/min/max/clamp считаются; непонятное → None."""
     if not value:
         return None
-    if color := _color(value):
-        return color
-    first = value.strip().lower().split()[0] if value.strip() else ""
-    if color := _color(first):
-        return color
-    if m := _HEX_IN.search(value.lower()):
-        return _color(m.group())
-    return None
+    v = value.strip().lower()
+    if re.search(r"\b(calc|min|max|clamp)\(", v):
+        expr = re.sub(r"\bcalc\(", "(", v)
+
+        def to_px(m: re.Match[str]) -> str:
+            px = _px(float(m.group(1)), m.group(2), em, percent_of)
+            if px is None:
+                raise ValueError("percent of unknown")
+            return repr(px)
+
+        try:
+            return _eval(ast.parse(_LENGTH.sub(to_px, expr), mode="eval").body)
+        except (ValueError, SyntaxError, TypeError, ZeroDivisionError, RecursionError):
+            return None
+    m = _LENGTH.fullmatch(v)
+    return _px(float(m.group(1)), m.group(2), em, percent_of) if m else None
 
 
-def _style(attr: str | None) -> dict[str, str]:
-    props: dict[str, str] = {}
-    for decl in (attr or "").split(";"):
-        if ":" in decl:
-            key, value = decl.split(":", 1)
-            props[key.strip().lower()] = value.strip().lower().replace("!important", "").strip()
-    return props
+def _font_px(value: str, parent_px: float) -> float:
+    v = value.strip()
+    if v in _FONT_KEYWORDS:
+        return _FONT_KEYWORDS[v]
+    if v == "smaller":
+        return parent_px / 1.2
+    if v == "larger":
+        return parent_px * 1.2
+    if v == "initial":
+        return DEFAULT_FONT_PX
+    if v in _RESET:
+        return parent_px
+    px = _length(v, parent_px, parent_px)
+    if px is None:
+        # невалидное значение браузер просто игнорирует; невычислимую функцию — нет, перестрахуемся
+        return 0.0 if "(" in v else parent_px
+    return max(px, 0.0)
 
 
-def _font_tiny(value: str | None, parent_tiny: bool) -> bool:
-    """Вычисляемый «невидимо мелкий» шрифт. Наследуется, но потомок может его переопределить:
-    font-size:0 на обёртке + нормальный размер у детей — обычная вёрстка писем, не сокрытие."""
-    if not value or not (m := _SIZE.match(value.strip())):
-        return parent_tiny
-    number, unit = float(m.group(1)), m.group(2) or "px"
-    if number <= 0:
+# ---------------------------------------------------------------- разбор CSS
+
+
+def _split_top(value: str, sep: str | None = None) -> list[str]:
+    """Разбивает по пробелам (или sep) вне скобок и кавычек."""
+    parts: list[str] = []
+    current: list[str] = []
+    depth, quote = 0, ""
+    for ch in value:
+        if quote:
+            quote = "" if ch == quote else quote
+        elif ch in "\"'":
+            quote = ch
+        elif ch == "(":
+            depth += 1
+        elif ch == ")":
+            depth = max(depth - 1, 0)
+        elif depth == 0 and (ch == sep if sep else ch.isspace()):
+            parts.append("".join(current))
+            current = []
+            continue
+        current.append(ch)
+    parts.append("".join(current))
+    return [p.strip() for p in parts if p.strip()]
+
+
+_SHORTHANDS = {
+    "font": ("font-size", "line-height"),
+    "background": ("background-color", "background-image"),
+    "margin": ("margin-top", "margin-right", "margin-bottom", "margin-left"),
+    "inset": ("top", "right", "bottom", "left"),
+    "overflow": ("overflow-x", "overflow-y"),
+}
+_RELEVANT = {
+    "display", "visibility", "font-size", "line-height", "color", "-webkit-text-fill-color",
+    "background-color", "background-image", "opacity", "overflow-x", "overflow-y", "max-height",
+    "height", "width", "max-width", "mso-hide", "position", "left", "top", "right", "bottom",
+    "margin-left", "margin-top", "margin-right", "margin-bottom", "clip", "clip-path", "transform",
+    "translate", "scale", "zoom", "filter", "content-visibility", "text-indent",
+}
+_FONT_SIZE_TOKEN = re.compile(
+    r"(0|-?[\d.]+(?:px|pt|pc|in|cm|mm|q|em|rem|ex|ch|vw|vh|vmin|vmax|%)|xx-small|x-small|small|medium|"
+    r"large|x-large|xx-large|xxx-large|smaller|larger|(?:calc|min|max|clamp)\(.*\))(?:/(.+))?"
+)
+
+
+def _expand(prop: str, value: str) -> list[tuple[str, str]]:
+    """Шорткат → лонгхенды, которые нам нужны."""
+    if prop == "font":
+        for token in _split_top(value):
+            if m := _FONT_SIZE_TOKEN.fullmatch(token):
+                return [("font-size", m.group(1))] + ([("line-height", m.group(2))] if m.group(2) else [])
+        return []
+    if prop == "background":
+        if value in _RESET or value == "none":
+            return [("background-color", "transparent"), ("background-image", "none")]
+        color, image = "transparent", "none"
+        for layer in _split_top(value, ","):
+            for token in _split_top(layer):
+                if "gradient(" in token or token.startswith("url("):
+                    image = token
+                elif parse_color(token):
+                    color = token
+        return [("background-color", color), ("background-image", image)]
+    if prop in ("margin", "inset"):
+        v = _split_top(value)
+        if not v:
+            return []
+        top = v[0]
+        right = v[1] if len(v) > 1 else top
+        bottom = v[2] if len(v) > 2 else top
+        left = v[3] if len(v) > 3 else right
+        return list(zip(_SHORTHANDS[prop], (top, right, bottom, left), strict=True))
+    if prop == "overflow":
+        v = _split_top(value) or ["visible"]
+        return [("overflow-x", v[0]), ("overflow-y", v[-1])]
+    return [(prop, value)]
+
+
+def declarations(text: str) -> list[tuple[str, str, bool]]:
+    """`a: b !important; …` → [(свойство, значение, important)], шорткаты развёрнуты."""
+    result: list[tuple[str, str, bool]] = []
+    for decl in _split_top(text, ";"):
+        if ":" not in decl:
+            continue
+        prop, value = (s.strip() for s in decl.split(":", 1))
+        prop = prop.lower()
+        important = False
+        if m := re.search(r"!\s*important\s*$", value, re.IGNORECASE):
+            important, value = True, value[: m.start()].strip()
+        if prop.startswith("--"):
+            result.append((prop, value, important))
+            continue
+        value = value.lower()
+        if prop in _SHORTHANDS:
+            if "var(" in value:  # разворачиваем после подстановки переменных
+                result += [(longhand, f"\x00{prop}\x00{value}", important) for longhand in _SHORTHANDS[prop]]
+            else:
+                result += [(p, v, important) for p, v in _expand(prop, value)]
+        elif prop in _RELEVANT:
+            result.append((prop, value, important))
+    return result
+
+
+# ---------------------------------------------------------------- селекторы
+
+
+@dataclass(eq=False)
+class _El:
+    """Элемент в момент открытия: всё, что нужно для сопоставления селекторов."""
+
+    tag: str
+    attrs: dict[str, str]
+    parent: _El | None
+    index: int = 0  # среди элементов-братьев
+    type_index: int = 0  # среди братьев с тем же тегом
+    children: list[_El] = field(default_factory=list)
+
+    def __post_init__(self) -> None:
+        self.id = self.attrs.get("id", "").strip().lower()
+        self.classes = frozenset(self.attrs.get("class", "").lower().split())
+        self.keys = frozenset({self.tag, *(f".{c}" for c in self.classes), *([f"#{self.id}"] if self.id else [])})
+        # ключи всех предков: правило `.a .b` не проверяем у элемента, над которым нет `.a`
+        self.ancestor_keys: frozenset[str] = (
+            self.parent.ancestor_keys | self.parent.keys if self.parent else frozenset()
+        )
+
+    def previous(self) -> Iterator[_El]:
+        """Предыдущие братья, ближайший первым."""
+        if self.parent:
+            for i in range(self.index - 1, -1, -1):
+                yield self.parent.children[i]
+
+
+@dataclass
+class _Compound:
+    tag: str | None = None
+    ids: list[str] = field(default_factory=list)
+    classes: list[str] = field(default_factory=list)
+    attrs: list[tuple[str, str, str, bool]] = field(default_factory=list)  # имя, оператор, значение, без регистра
+    pseudos: list[tuple[str, str]] = field(default_factory=list)
+    first_line: bool = False  # ::first-line / ::first-letter: стиль ложится на текст элемента
+
+
+_IDENT = re.compile(r"-?(?:[_a-zA-Z\u00a0-\uffff]|\\.)(?:[\w\-\u00a0-\uffff]|\\.)*")
+_PSEUDO = re.compile(r"::?(-?(?:[_a-zA-Z]|\\.)(?:[\w\-]|\\.)*)")
+_ATTR = re.compile(r"\s*([\w\-:]+)\s*(?:([~|^$*]?=)\s*(\"[^\"]*\"|'[^']*'|[^\s\]]+)\s*([is])?)?\s*", re.IGNORECASE)
+_UNESCAPE = re.compile(r"\\(.)")
+# стиль ::before/::after и т.п. относится к сгенерированному контенту, а не к тексту письма
+_GENERATED = {"before", "after", "marker", "placeholder", "selection", "backdrop", "file-selector-button", "cue"}
+
+
+def _parse_compound(s: str, i: int) -> tuple[_Compound | None, int]:
+    comp = _Compound()
+    if m := _IDENT.match(s, i):
+        comp.tag = _UNESCAPE.sub(r"\1", m.group()).lower()
+        i = m.end()
+    elif s.startswith("*", i):
+        i += 1
+    while i < len(s) and not s[i].isspace() and s[i] not in ">+~,":
+        ch = s[i]
+        if ch in "#." and (m := _IDENT.match(s, i + 1)):
+            name = _UNESCAPE.sub(r"\1", m.group()).lower()
+            (comp.ids if ch == "#" else comp.classes).append(name)
+            i = m.end()
+        elif ch == "[":
+            end = s.find("]", i)
+            if end == -1 or not (m := _ATTR.fullmatch(s, i + 1, end)):
+                return None, len(s)
+            value = (m.group(3) or "").strip("\"'")
+            comp.attrs.append((m.group(1).lower(), m.group(2) or "", value, (m.group(4) or "").lower() == "i"))
+            i = end + 1
+        elif ch == ":":
+            element = s.startswith("::", i)
+            if not (m := _PSEUDO.match(s, i)):
+                return None, len(s)
+            name, i = _UNESCAPE.sub(r"\1", m.group(1)).lower(), m.end()
+            arg = ""
+            if i < len(s) and s[i] == "(":
+                depth, j = 0, i
+                while j < len(s):
+                    depth += {"(": 1, ")": -1}.get(s[j], 0)
+                    j += 1
+                    if depth == 0:
+                        break
+                arg, i = s[i + 1 : j - 1], j
+            if name in _GENERATED:
+                return None, len(s)
+            if name in ("first-line", "first-letter"):
+                comp.first_line = True
+            elif element:
+                return None, len(s)
+            else:
+                comp.pseudos.append((name, arg))
+        else:
+            return None, len(s)
+    return comp, i
+
+
+def _parse_complex(selector: str) -> list[tuple[str, _Compound]] | None:
+    """`a > .b c` → [("", a), (">", .b), (" ", c)]; None — разобрать не удалось."""
+    s = selector.strip()
+    parts: list[tuple[str, _Compound]] = []
+    comb, i = "", 0
+    while i < len(s):
+        if s[i].isspace():
+            i += 1
+            if parts and not comb:
+                comb = " "
+            continue
+        if s[i] in ">+~":
+            comb, i = s[i], i + 1
+            continue
+        comp, i = _parse_compound(s, i)
+        if comp is None:
+            return None
+        parts.append((comb if parts else "", comp))
+        comb = ""
+    return parts or None
+
+
+def _specificity(parts: list[tuple[str, _Compound]]) -> tuple[int, int, int]:
+    a = b = c = 0
+    for _, comp in parts:
+        a += len(comp.ids)
+        b += len(comp.classes) + len(comp.attrs)
+        c += (1 if comp.tag else 0) + (1 if comp.first_line else 0)
+        for name, arg in comp.pseudos:
+            if name == "where":
+                continue
+            if name in ("not", "is", "matches", "-webkit-any", "has"):
+                inner = [_specificity(p) for sel in _split_top(arg, ",") if (p := _parse_complex(sel))]
+                if inner:
+                    best = max(inner)
+                    a, b, c = a + best[0], b + best[1], c + best[2]
+            else:
+                b += 1
+    return a, b, c
+
+
+Tri = bool | None  # True / False / None = «не знаем»
+
+
+def _all(results: Iterator[Tri]) -> Tri:
+    out: Tri = True
+    for r in results:
+        if r is False:
+            return False
+        if r is None:
+            out = None
+    return out
+
+
+def _any(results: Iterator[Tri]) -> Tri:
+    out: Tri = False
+    for r in results:
+        if r is True:
+            return True
+        if r is None:
+            out = None
+    return out
+
+
+@functools.lru_cache(maxsize=256)
+def _nth_formula(formula: str) -> tuple[int, int] | None:
+    """`2n+1` → (a, b); `of S` и прочее непонятное → None."""
+    f = formula.strip().lower()
+    if " of " in f:
+        return None
+    f = {"odd": "2n+1", "even": "2n"}.get(f, f).replace(" ", "")
+    m = re.fullmatch(r"([+-]?\d*)n([+-]\d+)?|([+-]?\d+)", f)
+    if not m:
+        return None
+    if m.group(3) is not None:
+        return 0, int(m.group(3))
+    a = int(m.group(1) + "1") if m.group(1) in ("", "+", "-") else int(m.group(1))
+    return a, int(m.group(2) or 0)
+
+
+def _nth(formula: str, position: int) -> Tri:
+    parsed = _nth_formula(formula)
+    if parsed is None:
+        return None
+    a, b = parsed
+    if a == 0:
+        return position == b
+    return (position - b) % a == 0 and (position - b) // a >= 0
+
+
+def _attr_match(el: _El, name: str, op: str, value: str, nocase: bool) -> bool:
+    if name not in el.attrs:
+        return False
+    actual = el.attrs[name]
+    if nocase or name in ("class", "id", "type"):
+        actual, value = actual.lower(), value.lower()
+    if not op:
         return True
-    if unit in ("em", "%"):
-        return parent_tiny  # относительный размер от нулевого родителя остаётся нулевым
-    return unit in ("px", "pt") and number < 2
+    if op == "=":
+        return actual == value
+    if op == "~=":
+        return value in actual.split()
+    if op == "|=":
+        return actual == value or actual.startswith(value + "-")
+    if op == "^=":
+        return bool(value) and actual.startswith(value)
+    if op == "$=":
+        return bool(value) and actual.endswith(value)
+    return bool(value) and value in actual  # *=
 
 
-def _zero(value: str | None) -> bool:
-    return bool(value) and bool(m := _SIZE.match(value.strip())) and float(m.group(1)) <= 0
+def _pseudo(el: _El, name: str, arg: str) -> Tri:
+    if name == "first-child":
+        return el.index == 0
+    if name == "nth-child":
+        return _nth(arg, el.index + 1)
+    if name == "first-of-type":
+        return el.type_index == 0
+    if name == "nth-of-type":
+        return _nth(arg, el.type_index + 1)
+    if name == "root":
+        return el.tag == "html"
+    if name in ("link", "any-link"):
+        return el.tag in ("a", "area") and "href" in el.attrs
+    if name == "checked":
+        return "checked" in el.attrs or "selected" in el.attrs
+    if name == "disabled":
+        return "disabled" in el.attrs
+    if name == "enabled":
+        return "disabled" not in el.attrs
+    if name in ("hover", "focus", "focus-within", "focus-visible", "active", "visited", "target"):
+        return False  # в покое — нет
+    if name in ("not", "is", "matches", "-webkit-any", "where"):
+        inner = [_match(p, el) if (p := _parse_complex(sel)) else None for sel in _split_top(arg, ",")]
+        hit = _any(iter(inner))
+        if name == "not":
+            return None if hit is None else not hit
+        return hit
+    return None  # :last-child, :has, :empty, :lang … — не знаем
+
+
+def _match_compound(comp: _Compound, el: _El) -> Tri:
+    if comp.tag and comp.tag != el.tag:
+        return False
+    if comp.ids and any(i != el.id for i in comp.ids):
+        return False
+    if comp.classes and not set(comp.classes) <= el.classes:
+        return False
+    if not all(_attr_match(el, *a) for a in comp.attrs):
+        return False
+    result = _all(_pseudo(el, name, arg) for name, arg in comp.pseudos)
+    return None if result is True and comp.first_line else result
+
+
+_MATCH_STEPS = 2000  # на одно сопоставление
+DOCUMENT_STEPS = 400_000  # на весь документ: письмо не должно уметь подвесить сервер селекторами
+
+
+def _match(parts: list[tuple[str, _Compound]], el: _El, document_budget: list[int] | None = None) -> Tri:
+    """Исчерпан бюджет — «не знаем»: такое правило дальше может только скрывать."""
+    local = [_MATCH_STEPS]
+    shared = document_budget if document_budget is not None else [DOCUMENT_STEPS]
+
+    def at(idx: int, node: _El) -> Tri:
+        local[0] -= 1
+        shared[0] -= 1
+        if local[0] <= 0 or shared[0] <= 0:
+            return None
+        here = _match_compound(parts[idx][1], node)
+        if here is False or idx == 0:
+            return here
+        comb = parts[idx][0]
+        rest: Tri
+        if comb == ">":
+            rest = at(idx - 1, node.parent) if node.parent else False
+        elif comb == "+":
+            prev = next(node.previous(), None)
+            rest = at(idx - 1, prev) if prev else False
+        elif comb == "~":
+            rest = _any(at(idx - 1, p) for p in node.previous())
+        else:
+            ancestors = []
+            p = node.parent
+            while p is not None:
+                ancestors.append(p)
+                p = p.parent
+            rest = _any(at(idx - 1, a) for a in ancestors)
+        return _all(iter((here, rest)))
+
+    return at(len(parts) - 1, el)
+
+
+def _media_applies(query: str) -> bool:
+    """@media для настольного окна ~1000px в светлой теме. Нераспознанные условия считаем выполненными."""
+    q = query.strip().lower()
+    if not q:
+        return True
+    for alternative in _split_top(q, ","):
+        if re.search(r"\bprint\b", alternative) and not re.search(r"\b(screen|all)\b", alternative):
+            continue
+        negate = alternative.startswith("not ")
+        ok = True
+        for feature, value in re.findall(r"\(\s*([\w-]+)\s*:\s*([^)]+)\)", alternative):
+            px = _length(value.strip(), DEFAULT_FONT_PX)
+            if feature in ("max-width", "max-device-width"):
+                ok = ok and (px is None or px >= VIEWPORT_W)
+            elif feature in ("min-width", "min-device-width"):
+                ok = ok and (px is None or px <= VIEWPORT_W)
+            elif feature in ("max-height", "max-device-height"):
+                ok = ok and (px is None or px >= VIEWPORT_H)
+            elif feature in ("min-height", "min-device-height"):
+                ok = ok and (px is None or px <= VIEWPORT_H)
+            elif feature == "prefers-color-scheme":
+                ok = ok and value.strip() != "dark"
+        if ok != negate:
+            return True
+    return False
+
+
+@dataclass
+class _Rule:
+    parts: list[tuple[str, _Compound]]
+    specificity: tuple[int, int, int]
+    order: int
+    decls: list[tuple[str, str, bool]]
+    required: frozenset[str] = frozenset()  # ключи, которые обязаны быть у предков
+    # что из правила годится, если применимость не проверить: только прячущее (font-size — по месту)
+    hiding: list[tuple[str, str, bool]] = field(default_factory=list)
+
+    def __post_init__(self) -> None:
+        self.hiding = [
+            d for d in self.decls
+            if d[0] == "font-size" or d[0].startswith("--") or _hiding_only(d[0], d[1], DEFAULT_FONT_PX)
+        ]
+        keys: set[str] = set()
+        for i in range(len(self.parts) - 1, 0, -1):
+            if self.parts[i][0] not in (" ", ">"):
+                break  # дальше — братья предков, а не предки
+            comp = self.parts[i - 1][1]
+            keys |= {*(f".{c}" for c in comp.classes), *(f"#{x}" for x in comp.ids)}
+            if comp.tag:
+                keys.add(comp.tag)
+        self.required = frozenset(keys)
+
+
+class _Stylesheet:
+    def __init__(self, sources: list[tuple[str, str]]) -> None:
+        self.by_id: dict[str, list[_Rule]] = defaultdict(list)
+        self.by_class: dict[str, list[_Rule]] = defaultdict(list)
+        self.by_tag: dict[str, list[_Rule]] = defaultdict(list)
+        self.universal: list[_Rule] = []
+        self._order = 0
+        self.budget = [DOCUMENT_STEPS]
+        for media, css in sources:
+            if _media_applies(media):
+                self._walk(css)
+
+    def _walk(self, css: str) -> None:
+        css = re.sub(r"/\*.*?\*/", "", css, flags=re.DOTALL)
+        css = re.sub(r"@(?:import|charset|namespace)[^;{]*;", "", css, flags=re.IGNORECASE)
+        i = 0
+        while (brace := css.find("{", i)) != -1:
+            prelude = css[i:brace].strip()
+            depth, j = 1, brace + 1
+            while j < len(css) and depth:
+                depth += {"{": 1, "}": -1}.get(css[j], 0)
+                j += 1
+            body, i = css[brace + 1 : j - 1], j
+            if prelude.startswith("@"):
+                at = prelude.lower()
+                if at.startswith("@media"):
+                    if _media_applies(at[6:]):
+                        self._walk(body)
+                elif at.startswith(("@supports", "@layer", "@container", "@scope", "@document", "@-moz-document")):
+                    self._walk(body)
+                continue  # @font-face, @keyframes, @page…
+            decls = declarations(body)
+            if not decls:
+                continue
+            for selector in _split_top(prelude, ","):
+                parts = _parse_complex(selector)
+                if not parts:
+                    continue
+                rule = _Rule(parts, _specificity(parts), self._order, decls)
+                self._order += 1
+                last = parts[-1][1]
+                if last.ids:
+                    self.by_id[last.ids[0]].append(rule)
+                elif last.classes:
+                    self.by_class[last.classes[0]].append(rule)
+                elif last.tag:
+                    self.by_tag[last.tag].append(rule)
+                else:
+                    self.universal.append(rule)
+
+    def matching(self, el: _El) -> Iterator[tuple[_Rule, bool]]:
+        """Правила, которые могут подходить элементу, и признак «подходит точно»."""
+        candidates = [*self.universal, *self.by_tag.get(el.tag, ())]
+        if el.id:
+            candidates += self.by_id.get(el.id, ())
+        for cls in el.classes:
+            candidates += self.by_class.get(cls, ())
+        seen: set[int] = set()
+        for rule in candidates:
+            if rule.order in seen:
+                continue
+            seen.add(rule.order)
+            if not rule.required <= el.ancestor_keys:
+                continue
+            hit = _match(rule.parts, el, self.budget) if self.budget[0] > 0 else None
+            if hit is not False:
+                yield rule, hit is True
+
+
+# ---------------------------------------------------------------- вычисление видимости
 
 
 @dataclass
 class _Frame:
     tag: str
-    removed: bool  # структурно скрыт (display:none, opacity:0, обрезка…) — потомки это не отменят
-    countable: bool  # считать ли вырезанный текст «скрытым» (script/style — нет)
-    color: str | None  # вычисляемые свойства: наследуются, но переопределяются потомками
-    background: str | None
-    font_tiny: bool
+    el: _El
+    removed: bool  # структурно скрыт — потомки это не отменят
+    countable: bool
+    font_px: float
+    color: RGBA
+    fill: RGBA | None  # -webkit-text-fill-color, если задан
+    backdrop: tuple[RGBA, ...] | None  # фон под текстом; None — неизвестен (картинка)
     visibility_hidden: bool
+    opacity: float
+    variables: dict[str, str]
+    details_closed: bool = False
 
     @property
     def invisible(self) -> bool:
-        return (
-            self.removed
-            or self.font_tiny
-            or self.visibility_hidden
-            or self.color == "transparent"
-            or (self.color is not None and self.color == self.background)
-        )
+        if self.removed or self.visibility_hidden or self.details_closed or self.font_px < MIN_FONT_PX:
+            return True
+        paint = self.fill or self.color
+        if paint[3] < MIN_OPACITY:
+            return True
+        if self.backdrop is None:
+            return False
+        return all(_contrast(_over(paint, bg), bg) < MIN_CONTRAST for bg in self.backdrop)
 
 
-@dataclass(frozen=True)
-class HtmlText:
-    text: str
-    hidden_chars: int  # сколько видимых символов текста было спрятано вёрсткой
+_VAR = re.compile(r"var\(\s*(--[\w-]+)\s*(?:,((?:[^()]|\([^()]*\))*))?\)")
+
+
+def _substitute(value: str, variables: dict[str, str]) -> str | None:
+    """var(--x, запасное) → значение. Неопределённая переменная без запасного → None (как unset)."""
+    for _ in range(16):
+        m = _VAR.search(value)
+        if not m:
+            return value.strip().lower()
+        replacement = variables.get(m.group(1))
+        if replacement is None:
+            if m.group(2) is None:
+                return None
+            replacement = m.group(2)
+        value = value[: m.start()] + replacement + value[m.end() :]
+    return None
+
+
+def _hiding_only(prop: str, value: str, parent_font_px: float) -> bool:
+    """Годится ли объявление из правила, применимость которого не проверить: только то, что прячет."""
+    if "var(" in value or value.startswith("\x00"):
+        return False
+    if prop == "display":
+        return value == "none"
+    if prop == "visibility":
+        return value in ("hidden", "collapse")
+    if prop in ("opacity", "zoom"):
+        try:
+            return _num(value, 1.0) <= MIN_OPACITY
+        except ValueError:
+            return False
+    if prop == "font-size":
+        return _font_px(value, parent_font_px) < MIN_FONT_PX
+    if prop in ("color", "-webkit-text-fill-color"):
+        c = parse_color(value)
+        return c is not None and c[3] < MIN_OPACITY
+    return (prop, value) in {("mso-hide", "all"), ("content-visibility", "hidden")}
+
+
+def _transform_hides(value: str, em: float) -> bool:
+    for name, args in re.findall(r"([\w-]+)\(([^()]*)\)", value):
+        nums = [a for a in re.split(r"[\s,]+", args.strip()) if a]
+        name = name.lower()
+        try:
+            if name.startswith("scale"):
+                if any(abs(_num(n, 1.0)) <= 0.05 for n in nums if re.fullmatch(r"-?[\d.]+%?", n)):
+                    return True
+            elif name == "matrix" and len(nums) == 6:
+                a, b, c, d, e, f = (float(n) for n in nums)
+                if abs(a * d - b * c) <= 0.01 or max(abs(e), abs(f)) >= FAR_PX * 3 or min(e, f) <= -FAR_PX:
+                    return True
+            elif name.startswith("translate"):
+                for n in nums:
+                    px = _length(n, em)
+                    if px is not None and (px <= -FAR_PX or px >= FAR_PX * 3):
+                        return True
+            elif name in ("rotatex", "rotatey") and nums:
+                m = re.fullmatch(r"(-?[\d.]+)(deg|turn|rad)?", nums[0])
+                if m:
+                    deg = float(m.group(1)) * {"deg": 1.0, "turn": 360.0, "rad": 57.29577951308232, None: 1.0}[m.group(2)]
+                    if abs((deg % 180) - 90) <= 3:
+                        return True
+        except ValueError:
+            continue
+    return False
+
+
+def _clip_hides(clip: str | None, clip_path: str | None, em: float) -> bool:
+    if clip and (m := re.search(r"rect\(([^)]*)\)", clip)):
+        vals = [None if v == "auto" else _length(v, em) for v in re.split(r"[\s,]+", m.group(1).strip()) if v]
+        if len(vals) == 4:
+            top, right, bottom, left = vals
+            if (top is not None and bottom is not None and bottom - top <= 2) or (
+                left is not None and right is not None and right - left <= 2
+            ):
+                return True
+    if clip_path:
+        try:
+            if m := re.search(r"inset\(([^)]*)\)", clip_path):
+                for v in m.group(1).split():
+                    if v.endswith("%") and _num(v, 100) >= 50:
+                        return True
+                    if (px := _length(v, em)) is not None and px >= FAR_PX:
+                        return True
+            if m := re.search(r"(?:circle|ellipse)\(\s*([^\s)]+)", clip_path):
+                r = m.group(1)
+                if r.endswith("%") and _num(r, 100) <= 0.5 or (px := _length(r, em)) is not None and px <= 1:
+                    return True
+        except ValueError:
+            pass
+        if m := re.search(r"polygon\(([^)]*)\)", clip_path):
+            if len({p.strip() for p in m.group(1).split(",")}) <= 2:
+                return True
+    return False
+
+
+def _backdrop(
+    color_value: str | None, image_value: str | None, bgcolor_attr: str | None, parent: tuple[RGBA, ...] | None
+) -> tuple[RGBA, ...] | None:
+    if image_value and image_value != "none" and image_value not in _RESET:
+        if "gradient(" in image_value:
+            inner = image_value[image_value.find("(") + 1 : image_value.rfind(")")]
+            stops = []
+            for stop in _split_top(inner, ","):
+                tokens = _split_top(stop)
+                if tokens and (c := parse_color(tokens[0])):
+                    stops.append(c)
+            if not stops:
+                return None
+            base = parent[0] if parent else _WHITE
+            return tuple(_over(c, base) for c in stops)
+        solid = parse_color(color_value) or parse_color(bgcolor_attr)
+        if solid is None or solid[3] < MIN_OPACITY:
+            return None  # картинка без цвета под ней: фон неизвестен
+    color = parse_color(color_value) or parse_color(bgcolor_attr)
+    if color is None or color[3] < MIN_OPACITY:
+        return parent
+    if color[3] >= 0.99:
+        return (color,)
+    return tuple(_over(color, bg) for bg in parent) if parent else None
 
 
 class _Parser(HTMLParser):
-    def __init__(self) -> None:
+    def __init__(self, styles: _Stylesheet) -> None:
         super().__init__(convert_charrefs=True)
-        # по умолчанию: чёрный текст на белом фоне, как в почтовом клиенте
-        self.stack: list[_Frame] = [_Frame("#root", False, True, "#000000", "#ffffff", False, False)]
+        self.styles = styles
+        root = _El("#root", {}, None)
+        self.stack: list[_Frame] = [
+            _Frame("#root", root, False, True, DEFAULT_FONT_PX, _BLACK, None, (_WHITE,), False, 1.0, {})
+        ]
         self.out: list[str] = []
         self.hidden_chars = 0
         self._href: str | None = None
 
-    # -- видимость -------------------------------------------------------------
+    def _cascade(self, el: _El, inline: str, parent: _Frame) -> dict[str, str]:
+        best: dict[str, tuple[tuple[object, ...], str]] = {}
+
+        def offer(prop: str, value: str, key: tuple[object, ...]) -> None:
+            if prop not in best or key > best[prop][0]:  # type: ignore[operator]
+                best[prop] = (key, value)
+
+        for rule, certain in self.styles.matching(el):
+            for prop, value, important in rule.decls if certain else rule.hiding:
+                if not certain and prop == "font-size" and not _hiding_only(prop, value, parent.font_px):
+                    continue
+                offer(prop, value, (important, False, rule.specificity, rule.order))
+        for n, (prop, value, important) in enumerate(declarations(inline)):
+            offer(prop, value, (important, True, (0, 0, 0), n))
+        return {prop: value for prop, (_, value) in best.items()}
+
     def _frame_for(self, tag: str, attrs: list[tuple[str, str | None]]) -> _Frame:
         parent = self.stack[-1]
-        a = {k.lower(): v for k, v in attrs}
-        css = _style(a.get("style"))
+        a = {k.lower(): (v or "") for k, v in attrs}
+        siblings = parent.el.children
+        el = _El(tag, a, parent.el, len(siblings), sum(1 for s in siblings if s.tag == tag))
+        siblings.append(el)
+        decls = self._cascade(el, a.get("style", ""), parent)
 
-        color = _color(css.get("color") or a.get("color") or (a.get("text") if tag == "body" else None))
-        background = _background(css.get("background-color") or css.get("background")) or _color(a.get("bgcolor"))
-        if ("background" in css or "background-image" in css) and background is None:
-            effective_bg = None  # фон-картинка: цвет фона неизвестен, белый текст может быть видим
+        variables = parent.variables
+        if own := {k: v for k, v in decls.items() if k.startswith("--")}:
+            variables = {**parent.variables, **own}
+
+        def get(prop: str) -> str | None:
+            value = decls.get(prop)
+            if value is None:
+                return None
+            if value.startswith("\x00"):
+                _, shorthand, raw = value.split("\x00", 2)
+                resolved = _substitute(raw, variables)
+                return None if resolved is None else dict(_expand(shorthand, resolved)).get(prop)
+            return _substitute(value, variables) if "var(" in value else value
+
+        # размер шрифта
+        fs = get("font-size")
+        if fs:
+            font_px = _font_px(fs, parent.font_px)
+        elif tag == "font" and a.get("size", "").strip() in _FONT_TAG_SIZES:
+            font_px = _FONT_TAG_SIZES[a["size"].strip()]
+        elif tag in ("small", "sub", "sup"):
+            font_px = parent.font_px * 0.83
+        elif tag == "big":
+            font_px = parent.font_px * 1.2
         else:
-            effective_bg = background or parent.background
-        effective_color = color or parent.color
+            font_px = parent.font_px
+
+        # цвет текста и фон под ним
+        color_value = get("color") or a.get("color") or (a.get("text") if tag == "body" else None)
+        color = parent.color
+        if color_value == "initial":
+            color = _BLACK
+        elif color_value and color_value not in _RESET and color_value != "currentcolor":
+            color = parse_color(color_value) or parent.color
+        fill_value = get("-webkit-text-fill-color")
+        fill = parent.fill
+        if fill_value in ("currentcolor", "initial"):
+            fill = None
+        elif fill_value and fill_value not in _RESET:
+            fill = parse_color(fill_value) or parent.fill
+        backdrop = _backdrop(
+            get("background-color"),
+            get("background-image") or (f"url({a['background']})" if a.get("background") else None),
+            a.get("bgcolor"),
+            parent.backdrop,
+        )
+
+        visibility = get("visibility")
+        if visibility in ("hidden", "collapse"):
+            visibility_hidden = True
+        elif visibility in ("visible", "initial"):
+            visibility_hidden = False
+        else:
+            visibility_hidden = parent.visibility_hidden
+
+        opacity = parent.opacity
+        for prop in ("opacity", "zoom"):
+            if (v := get(prop)) and v not in _RESET and v != "normal":
+                try:
+                    opacity *= min(max(_num(v, 1.0), 0.0), 1.0)
+                except ValueError:
+                    pass
+        if (f := get("filter")) and (m := re.search(r"opacity\(\s*([\d.]+%?)\s*\)", f)):
+            opacity *= min(_num(m.group(1), 1.0), 1.0)
+
+        em = font_px
+
+        def length(prop: str) -> float | None:
+            return _length(get(prop), em)
+
+        clipped = get("overflow-x") in ("hidden", "clip") or get("overflow-y") in ("hidden", "clip")
+        tiny_box = any(
+            ((px := length(p)) is not None and px <= 2) or get(p) in ("0%", "0")
+            for p in ("height", "max-height", "width", "max-width")
+        )
+        if (lh := get("line-height")) and not get("height"):
+            unitless = re.fullmatch(r"[\d.]+", lh)
+            lh_px = float(lh) * em if unitless else _length(lh, em, em)
+            tiny_box = tiny_box or (lh_px is not None and lh_px <= 2)
+        position = get("position") or "static"
+        offsets = [length(p) for p in ("left", "top", "right", "bottom")] if position != "static" else []
+        indent = length("text-indent")
+        offscreen = (
+            any(v is not None and (v <= -FAR_PX or v >= FAR_PX * 3) for v in offsets)
+            or any(v is not None and v <= -FAR_PX for v in (length("margin-left"), length("margin-top")))
+            or (indent is not None and indent <= -FAR_PX)
+        )
+        transform = " ".join(
+            filter(None, [
+                get("transform"),
+                f"translate({get('translate')})" if get("translate") else None,
+                f"scale({get('scale')})" if get("scale") else None,
+            ])
+        )
 
         removed = (
-            "hidden" in a
-            or css.get("display") == "none"
-            or css.get("mso-hide") == "all"
-            or (css.get("overflow") == "hidden" and any(
-                _zero(css.get(k)) for k in ("max-height", "height", "width", "max-width")
-            ))
+            parent.removed
+            or tag in _NOT_RENDERED
+            or "hidden" in a
+            or (tag == "dialog" and "open" not in a)
+            or (parent.details_closed and tag != "summary")
+            or get("display") == "none"
+            or get("mso-hide") == "all"
+            or get("content-visibility") == "hidden"
+            or opacity <= MIN_OPACITY
+            or (clipped and tiny_box)
+            or offscreen
+            or (bool(transform) and _transform_hides(transform, em))
+            or _clip_hides(get("clip"), get("clip-path"), em)
         )
-        try:
-            removed = removed or float(css.get("opacity", "1")) <= 0.05
-        except ValueError:
-            pass
-        visibility = css.get("visibility")
-        visibility_hidden = visibility in ("hidden", "collapse") if visibility else parent.visibility_hidden
-
-        if tag in _NOT_CONTENT:
-            return _Frame(tag, True, False, effective_color, effective_bg, False, False)
         return _Frame(
-            tag,
-            parent.removed or removed,
-            parent.countable,
-            effective_color,
-            effective_bg,
-            _font_tiny(css.get("font-size"), parent.font_tiny),
-            visibility_hidden,
+            tag=tag,
+            el=el,
+            removed=removed,
+            countable=parent.countable and tag not in _UNCOUNTED,
+            font_px=font_px,
+            color=color,
+            fill=fill,
+            backdrop=backdrop,
+            visibility_hidden=visibility_hidden,
+            opacity=opacity,
+            variables=variables,
+            details_closed=tag == "details" and "open" not in a,
         )
 
     # -- события парсера --------------------------------------------------------
@@ -178,6 +1091,11 @@ class _Parser(HTMLParser):
             self.out.append("\n• " if tag == "li" else "\n")
         elif tag == "a":
             self._href = dict(attrs).get("href")
+
+    def handle_startendtag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        self.handle_starttag(tag, attrs)
+        if tag not in _VOID:
+            self.handle_endtag(tag)
 
     def handle_endtag(self, tag: str) -> None:
         if tag in _VOID or not any(f.tag == tag for f in self.stack[1:]):
@@ -203,12 +1121,44 @@ class _Parser(HTMLParser):
             self.hidden_chars += len(data.strip())
 
 
+class _StyleCollector(HTMLParser):
+    """Первый проход: все <style> документа (браузер применяет их, где бы они ни стояли)."""
+
+    def __init__(self) -> None:
+        super().__init__(convert_charrefs=True)
+        self.sources: list[tuple[str, str]] = []
+        self._media: str | None = None
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        if tag == "style":
+            self._media = dict(attrs).get("media") or ""
+
+    def handle_endtag(self, tag: str) -> None:
+        if tag == "style":
+            self._media = None
+
+    def handle_data(self, data: str) -> None:
+        if self._media is not None:
+            self.sources.append((self._media, data))
+
+
+@dataclass(frozen=True)
+class HtmlText:
+    text: str
+    hidden_chars: int  # сколько символов текста было спрятано вёрсткой
+
+
+_INVISIBLE_CHARS = re.compile("[\\u200b-\\u200f\\u2060-\\u2064\\ufeff\\u00ad\\u034f\\u180e]")
+
+
 def html_to_text(html: str) -> HtmlText:
-    parser = _Parser()
+    collector = _StyleCollector()
+    collector.feed(html)
+    collector.close()
+    parser = _Parser(_Stylesheet(collector.sources))
     parser.feed(html)
     parser.close()
-    text = "".join(parser.out)
-    text = re.sub("[\u200b\u200c\u200d\u2060\ufeff\u00ad]", "", text)  # zero-width: ими дробят слова
+    text = _INVISIBLE_CHARS.sub("", "".join(parser.out))  # zero-width: ими дробят слова-триггеры
     text = re.sub(r"[ \t\r\f\v\xa0]+", " ", text)
     text = re.sub(r" *\n *", "\n", text)
     text = re.sub(r"\n{3,}", "\n\n", text)
