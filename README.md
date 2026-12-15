@@ -16,8 +16,8 @@ Claude's built-in Gmail connector only sees the Google account you signed in wit
 a student Google Workspace account, Microsoft 365, your university's own mail server)
 and lets Claude pick one by name or alias, or search every one of them at once.
 
-> *"What's new in my student mail this week?"*
-> *"Find the emails about the exam in all my mailboxes."*
+> *"What's new in my student mail this week?"*\
+> *"Find the emails about the exam in all my mailboxes."*\
 > *"Reply to the professor from my student address that I'll come on Thursday."*
 
 ## What Claude can do

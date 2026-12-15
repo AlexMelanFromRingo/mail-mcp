@@ -18,7 +18,7 @@ jobs:
         python: ["3.13", "3.14"]
     steps:
       - uses: actions/checkout@v7
-      - uses: astral-sh/setup-uv@v10
+      - uses: astral-sh/setup-uv@v10.4.2  # у setup-uv нет плавающих мажорных тегов
         with:
           python-version: ${{ matrix.python }}
       - name: Pull GreenMail (local IMAP/SMTP for integration tests)
