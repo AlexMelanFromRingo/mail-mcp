@@ -91,7 +91,6 @@ def test_hidden_html_is_removed_and_counted(hidden):
         # font-size:0 на обёртке убирает пробелы между блоками; у детей нормальный размер
         '<td style="font-size:0"><div style="display:inline-block;font-size:16px">{}</div></td>',
         '<div style="visibility:hidden"><span style="visibility:visible">{}</span></div>',
-        '<div style="background-image:url(hero.jpg)"><span style="color:#fff">{}</span></div>',
     ],
 )
 def test_visible_text_is_kept(visible):
@@ -164,6 +163,17 @@ def test_relative_font_size_inside_zero_font_stays_hidden():
         "<noembed>{}</noembed>",
         "<iframe>{}</iframe>",
         "<template><p>{}</p></template>",
+        # повторное ревью: комментарии, escape-последовательности, непроверяемые условия, картинки
+        '<p style="display:/**/none">{}</p>',
+        '<p style="di\\73 play:none">{}</p>',
+        "<style>.x{dis\\70 lay:none}</style><p class=x>{}</p>",
+        "<style>.\\78{display:none}</style><p class=x>{}</p>",
+        "<style>@supports (display:grid){.x{display:none}}</style><p class=x>{}</p>",
+        "<style>@media (hover:hover){.x{display:none}}</style><p class=x>{}</p>",
+        "<template><style>.x{display:none}</style></template><p class=x>{}</p>",
+        "<style>.X{display:none}</style><p class=x>{}</p>",  # в quirks-режиме совпадает
+        '<div style="background-image:url(white.png)"><span style="color:#fff">{}</span></div>',
+        "<style>.x{display:none} @supports (x:y){.x{display:block}}</style><p class=x>{}</p>",
     ],
 )
 def test_css_tricks_do_not_hide_text_from_the_filter(hidden):
@@ -185,7 +195,8 @@ def test_css_tricks_do_not_hide_text_from_the_filter(hidden):
         "<style>@media (prefers-color-scheme: dark){.t{color:#fff}}</style><p class=t>{}</p>",
         '<p style="color:#999">{}</p>',
         '<div style="font-size:0"><span style="font-size:14px">{}</span></div>',
-        '<div style="background:url(hero.jpg)"><h1 style="color:#fff">{}</h1></div>',
+        '<div style="background:#0e1730 url(hero.jpg)"><h1 style="color:#fff">{}</h1></div>',
+        '<td background="hero.jpg" bgcolor="#123456"><font color="white">{}</font></td>',
         "<details open><summary>s</summary>{}</details>",
         '<div style="position:relative;left:10px">{}</div>',
     ],

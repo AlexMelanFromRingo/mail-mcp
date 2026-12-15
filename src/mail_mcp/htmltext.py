@@ -27,7 +27,7 @@ import operator
 import re
 from collections import defaultdict
 from collections.abc import Callable, Iterator
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from html.parser import HTMLParser
 
 VIEWPORT_W = 1000.0  # окно настольного почтового клиента, для @media и vw
@@ -37,6 +37,8 @@ MIN_FONT_PX = 3.0  # мельче не читается
 MIN_CONTRAST = 1.4  # контраст по WCAG; #fefefe на белом ≈ 1.01, светло-серый #ccc ≈ 1.6
 MIN_OPACITY = 0.1
 FAR_PX = 1000.0  # дальше этого сдвиг уводит текст за экран
+MAX_HTML_CHARS = 2_000_000  # больше — обрезаем: письмо не должно уметь подвесить сервер
+MAX_ELEMENTS = 50_000  # дальше элементы считаются скрытыми, не разбираясь
 
 _BLOCK = {
     "p", "div", "tr", "li", "ul", "ol", "table", "blockquote", "section", "article",
@@ -331,13 +333,29 @@ def _expand(prop: str, value: str) -> list[tuple[str, str]]:
     return [(prop, value)]
 
 
+_COMMENT = re.compile(r"/\*.*?(?:\*/|$)", re.DOTALL)  # незакрытый комментарий тянется до конца
+_CSS_ESCAPE = re.compile(r"\\(?:([0-9a-fA-F]{1,6})[ \t\n\r\f]?|(.))", re.DOTALL)
+
+
+def _css_unescape(text: str) -> str:
+    """`disp\\61 lay` → `display`: как токенизатор CSS, иначе экранирование обходит сравнения."""
+
+    def repl(m: re.Match[str]) -> str:
+        if m.group(1):
+            cp = int(m.group(1), 16)
+            return chr(cp) if 0 < cp <= 0x10FFFF and not 0xD800 <= cp <= 0xDFFF else "\ufffd"
+        return m.group(2)
+
+    return _CSS_ESCAPE.sub(repl, text)
+
+
 def declarations(text: str) -> list[tuple[str, str, bool]]:
     """`a: b !important; …` → [(свойство, значение, important)], шорткаты развёрнуты."""
     result: list[tuple[str, str, bool]] = []
-    for decl in _split_top(text, ";"):
+    for decl in _split_top(_COMMENT.sub(" ", text), ";"):
         if ":" not in decl:
             continue
-        prop, value = (s.strip() for s in decl.split(":", 1))
+        prop, value = (_css_unescape(s).strip() for s in decl.split(":", 1))
         prop = prop.lower()
         important = False
         if m := re.search(r"!\s*important\s*$", value, re.IGNORECASE):
@@ -369,15 +387,15 @@ class _El:
     index: int = 0  # среди элементов-братьев
     type_index: int = 0  # среди братьев с тем же тегом
     children: list[_El] = field(default_factory=list)
+    type_counts: dict[str, int] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
-        self.id = self.attrs.get("id", "").strip().lower()
-        self.classes = frozenset(self.attrs.get("class", "").lower().split())
+        self.id_exact = self.attrs.get("id", "").strip()
+        self.classes_exact = frozenset(self.attrs.get("class", "").split())
+        self.id = self.id_exact.lower()
+        self.classes = frozenset(c.lower() for c in self.classes_exact)
+        # ключи для быстрого отсева правил (без учёта регистра — отсев только расширяет круг)
         self.keys = frozenset({self.tag, *(f".{c}" for c in self.classes), *([f"#{self.id}"] if self.id else [])})
-        # ключи всех предков: правило `.a .b` не проверяем у элемента, над которым нет `.a`
-        self.ancestor_keys: frozenset[str] = (
-            self.parent.ancestor_keys | self.parent.keys if self.parent else frozenset()
-        )
 
     def previous(self) -> Iterator[_El]:
         """Предыдущие братья, ближайший первым."""
@@ -399,7 +417,6 @@ class _Compound:
 _IDENT = re.compile(r"-?(?:[_a-zA-Z\u00a0-\uffff]|\\.)(?:[\w\-\u00a0-\uffff]|\\.)*")
 _PSEUDO = re.compile(r"::?(-?(?:[_a-zA-Z]|\\.)(?:[\w\-]|\\.)*)")
 _ATTR = re.compile(r"\s*([\w\-:]+)\s*(?:([~|^$*]?=)\s*(\"[^\"]*\"|'[^']*'|[^\s\]]+)\s*([is])?)?\s*", re.IGNORECASE)
-_UNESCAPE = re.compile(r"\\(.)")
 # стиль ::before/::after и т.п. относится к сгенерированному контенту, а не к тексту письма
 _GENERATED = {"before", "after", "marker", "placeholder", "selection", "backdrop", "file-selector-button", "cue"}
 
@@ -407,14 +424,14 @@ _GENERATED = {"before", "after", "marker", "placeholder", "selection", "backdrop
 def _parse_compound(s: str, i: int) -> tuple[_Compound | None, int]:
     comp = _Compound()
     if m := _IDENT.match(s, i):
-        comp.tag = _UNESCAPE.sub(r"\1", m.group()).lower()
+        comp.tag = _css_unescape(m.group()).lower()
         i = m.end()
     elif s.startswith("*", i):
         i += 1
     while i < len(s) and not s[i].isspace() and s[i] not in ">+~,":
         ch = s[i]
         if ch in "#." and (m := _IDENT.match(s, i + 1)):
-            name = _UNESCAPE.sub(r"\1", m.group()).lower()
+            name = _css_unescape(m.group())  # регистр важен: в стандартном режиме классы регистрозависимы
             (comp.ids if ch == "#" else comp.classes).append(name)
             i = m.end()
         elif ch == "[":
@@ -428,7 +445,7 @@ def _parse_compound(s: str, i: int) -> tuple[_Compound | None, int]:
             element = s.startswith("::", i)
             if not (m := _PSEUDO.match(s, i)):
                 return None, len(s)
-            name, i = _UNESCAPE.sub(r"\1", m.group(1)).lower(), m.end()
+            name, i = _css_unescape(m.group(1)).lower(), m.end()
             arg = ""
             if i < len(s) and s[i] == "(":
                 depth, j = 0, i
@@ -541,14 +558,21 @@ def _nth(formula: str, position: int) -> Tri:
     return (position - b) % a == 0 and (position - b) // a >= 0
 
 
-def _attr_match(el: _El, name: str, op: str, value: str, nocase: bool) -> bool:
+def _attr_match(el: _El, name: str, op: str, value: str, nocase: bool) -> Tri:
     if name not in el.attrs:
         return False
-    actual = el.attrs[name]
-    if nocase or name in ("class", "id", "type"):
-        actual, value = actual.lower(), value.lower()
     if not op:
         return True
+    actual = el.attrs[name]
+    if nocase or name == "type":
+        return _attr_compare(actual.lower(), op, value.lower())
+    if _attr_compare(actual, op, value):
+        return True
+    # class/id в quirks-режиме сравниваются без регистра
+    return None if name in ("class", "id") and _attr_compare(actual.lower(), op, value.lower()) else False
+
+
+def _attr_compare(actual: str, op: str, value: str) -> bool:
     if op == "=":
         return actual == value
     if op == "~=":
@@ -595,18 +619,27 @@ def _pseudo(el: _El, name: str, arg: str) -> Tri:
 def _match_compound(comp: _Compound, el: _El) -> Tri:
     if comp.tag and comp.tag != el.tag:
         return False
-    if comp.ids and any(i != el.id for i in comp.ids):
+    # совпадение только без учёта регистра: в quirks-режиме оно есть, в стандартном нет — «не знаем»
+    folded = False
+    for wanted in comp.ids:
+        if wanted != el.id_exact:
+            if wanted.lower() != el.id:
+                return False
+            folded = True
+    for wanted in comp.classes:
+        if wanted not in el.classes_exact:
+            if wanted.lower() not in el.classes:
+                return False
+            folded = True
+    attrs = _all(_attr_match(el, *a) for a in comp.attrs)
+    if attrs is False:
         return False
-    if comp.classes and not set(comp.classes) <= el.classes:
-        return False
-    if not all(_attr_match(el, *a) for a in comp.attrs):
-        return False
-    result = _all(_pseudo(el, name, arg) for name, arg in comp.pseudos)
-    return None if result is True and comp.first_line else result
+    result = _all(iter([attrs, *(_pseudo(el, name, arg) for name, arg in comp.pseudos)]))
+    return None if result is True and (comp.first_line or folded) else result
 
 
 _MATCH_STEPS = 2000  # на одно сопоставление
-DOCUMENT_STEPS = 400_000  # на весь документ: письмо не должно уметь подвесить сервер селекторами
+DOCUMENT_STEPS = 100_000  # на весь документ: письмо не должно уметь подвесить сервер селекторами
 
 
 def _match(parts: list[tuple[str, _Compound]], el: _El, document_budget: list[int] | None = None) -> Tri:
@@ -632,42 +665,54 @@ def _match(parts: list[tuple[str, _Compound]], el: _El, document_budget: list[in
         elif comb == "~":
             rest = _any(at(idx - 1, p) for p in node.previous())
         else:
-            ancestors = []
-            p = node.parent
-            while p is not None:
-                ancestors.append(p)
-                p = p.parent
-            rest = _any(at(idx - 1, a) for a in ancestors)
+            rest = _any(at(idx - 1, a) for a in _ancestors(node))  # лениво: каждый шаг списывается с бюджета
         return _all(iter((here, rest)))
 
     return at(len(parts) - 1, el)
 
 
-def _media_applies(query: str) -> bool:
-    """@media для настольного окна ~1000px в светлой теме. Нераспознанные условия считаем выполненными."""
+def _ancestors(node: _El) -> Iterator[_El]:
+    p = node.parent
+    while p is not None:
+        yield p
+        p = p.parent
+
+
+def _media_applies(query: str) -> Tri:
+    """@media для настольного окна ~1000px в светлой теме: да / нет / не знаем (непонятные условия)."""
     q = query.strip().lower()
     if not q:
         return True
+    results: list[Tri] = []
     for alternative in _split_top(q, ","):
-        if re.search(r"\bprint\b", alternative) and not re.search(r"\b(screen|all)\b", alternative):
-            continue
         negate = alternative.startswith("not ")
-        ok = True
+        types = set(re.findall(r"(?:^|\s)(screen|print|all|speech|tv|handheld|projection|braille|embossed|aural|tty)\b",
+                               alternative))
+        verdicts: list[Tri] = []
+        if types and not types & {"screen", "all"}:
+            verdicts.append(False)
         for feature, value in re.findall(r"\(\s*([\w-]+)\s*:\s*([^)]+)\)", alternative):
-            px = _length(value.strip(), DEFAULT_FONT_PX)
+            value = value.strip()
+            px = _length(value, DEFAULT_FONT_PX)
             if feature in ("max-width", "max-device-width"):
-                ok = ok and (px is None or px >= VIEWPORT_W)
+                verdicts.append(None if px is None else px >= VIEWPORT_W)
             elif feature in ("min-width", "min-device-width"):
-                ok = ok and (px is None or px <= VIEWPORT_W)
+                verdicts.append(None if px is None else px <= VIEWPORT_W)
             elif feature in ("max-height", "max-device-height"):
-                ok = ok and (px is None or px >= VIEWPORT_H)
+                verdicts.append(None if px is None else px >= VIEWPORT_H)
             elif feature in ("min-height", "min-device-height"):
-                ok = ok and (px is None or px <= VIEWPORT_H)
+                verdicts.append(None if px is None else px <= VIEWPORT_H)
             elif feature == "prefers-color-scheme":
-                ok = ok and value.strip() != "dark"
-        if ok != negate:
-            return True
-    return False
+                verdicts.append(value == "light")
+            elif feature == "orientation":
+                verdicts.append(value == "landscape")
+            else:
+                verdicts.append(None)
+        if re.search(r"\([^:()]+\)", alternative):  # (hover), (color) и прочие без значения
+            verdicts.append(None)
+        verdict = _all(iter(verdicts))
+        results.append(None if verdict is None else verdict != negate)
+    return _any(iter(results))
 
 
 @dataclass
@@ -676,6 +721,7 @@ class _Rule:
     specificity: tuple[int, int, int]
     order: int
     decls: list[tuple[str, str, bool]]
+    certain_context: bool = True  # False — внутри @supports, непонятного @media, <template>…
     required: frozenset[str] = frozenset()  # ключи, которые обязаны быть у предков
     # что из правила годится, если применимость не проверить: только прячущее (font-size — по месту)
     hiding: list[tuple[str, str, bool]] = field(default_factory=list)
@@ -690,26 +736,26 @@ class _Rule:
             if self.parts[i][0] not in (" ", ">"):
                 break  # дальше — братья предков, а не предки
             comp = self.parts[i - 1][1]
-            keys |= {*(f".{c}" for c in comp.classes), *(f"#{x}" for x in comp.ids)}
+            keys |= {*(f".{c.lower()}" for c in comp.classes), *(f"#{x.lower()}" for x in comp.ids)}
             if comp.tag:
                 keys.add(comp.tag)
         self.required = frozenset(keys)
 
 
 class _Stylesheet:
-    def __init__(self, sources: list[tuple[str, str]]) -> None:
+    def __init__(self, sources: list[tuple[str, str, bool]]) -> None:
         self.by_id: dict[str, list[_Rule]] = defaultdict(list)
         self.by_class: dict[str, list[_Rule]] = defaultdict(list)
         self.by_tag: dict[str, list[_Rule]] = defaultdict(list)
         self.universal: list[_Rule] = []
         self._order = 0
         self.budget = [DOCUMENT_STEPS]
-        for media, css in sources:
-            if _media_applies(media):
-                self._walk(css)
+        for media, css, certain in sources:
+            if (applies := _media_applies(media)) is not False:
+                self._walk(css, certain and applies is True)
 
-    def _walk(self, css: str) -> None:
-        css = re.sub(r"/\*.*?\*/", "", css, flags=re.DOTALL)
+    def _walk(self, css: str, certain: bool) -> None:
+        css = _COMMENT.sub(" ", css)
         css = re.sub(r"@(?:import|charset|namespace)[^;{]*;", "", css, flags=re.IGNORECASE)
         i = 0
         while (brace := css.find("{", i)) != -1:
@@ -722,10 +768,12 @@ class _Stylesheet:
             if prelude.startswith("@"):
                 at = prelude.lower()
                 if at.startswith("@media"):
-                    if _media_applies(at[6:]):
-                        self._walk(body)
-                elif at.startswith(("@supports", "@layer", "@container", "@scope", "@document", "@-moz-document")):
-                    self._walk(body)
+                    if (applies := _media_applies(at[6:])) is not False:
+                        self._walk(body, certain and applies is True)
+                elif at.startswith("@layer"):
+                    self._walk(body, certain)
+                elif at.startswith(("@supports", "@container", "@scope", "@document", "@-moz-document")):
+                    self._walk(body, False)  # условие не проверить — такие правила могут только прятать
                 continue  # @font-face, @keyframes, @page…
             decls = declarations(body)
             if not decls:
@@ -734,19 +782,19 @@ class _Stylesheet:
                 parts = _parse_complex(selector)
                 if not parts:
                     continue
-                rule = _Rule(parts, _specificity(parts), self._order, decls)
+                rule = _Rule(parts, _specificity(parts), self._order, decls, certain)
                 self._order += 1
                 last = parts[-1][1]
                 if last.ids:
-                    self.by_id[last.ids[0]].append(rule)
+                    self.by_id[last.ids[0].lower()].append(rule)
                 elif last.classes:
-                    self.by_class[last.classes[0]].append(rule)
+                    self.by_class[last.classes[0].lower()].append(rule)
                 elif last.tag:
                     self.by_tag[last.tag].append(rule)
                 else:
                     self.universal.append(rule)
 
-    def matching(self, el: _El) -> Iterator[tuple[_Rule, bool]]:
+    def matching(self, el: _El, ancestor_keys: dict[str, int]) -> Iterator[tuple[_Rule, bool]]:
         """Правила, которые могут подходить элементу, и признак «подходит точно»."""
         candidates = [*self.universal, *self.by_tag.get(el.tag, ())]
         if el.id:
@@ -754,15 +802,16 @@ class _Stylesheet:
         for cls in el.classes:
             candidates += self.by_class.get(cls, ())
         seen: set[int] = set()
+        exhausted = self.budget[0] <= 0
         for rule in candidates:
-            if rule.order in seen:
-                continue
+            if rule.order in seen or (exhausted and not rule.hiding):
+                continue  # бюджет кончился — нужны только правила, способные что-то спрятать
             seen.add(rule.order)
-            if not rule.required <= el.ancestor_keys:
-                continue
+            if not all(ancestor_keys.get(k) for k in rule.required):
+                continue  # `.a .b` у элемента, над которым нет `.a`
             hit = _match(rule.parts, el, self.budget) if self.budget[0] > 0 else None
             if hit is not False:
-                yield rule, hit is True
+                yield rule, hit is True and rule.certain_context
 
 
 # ---------------------------------------------------------------- вычисление видимости
@@ -906,9 +955,8 @@ def _backdrop(
                 return None
             base = parent[0] if parent else _WHITE
             return tuple(_over(c, base) for c in stops)
-        solid = parse_color(color_value) or parse_color(bgcolor_attr)
-        if solid is None or solid[3] < MIN_OPACITY:
-            return None  # картинка без цвета под ней: фон неизвестен
+        # картинка может не загрузиться (почтовики их блокируют) — тогда виден цвет под ней или фон
+        # родителя; белый текст на «картинке» поверх белой страницы считаем невидимым
     color = parse_color(color_value) or parse_color(bgcolor_attr)
     if color is None or color[3] < MIN_OPACITY:
         return parent
@@ -928,6 +976,20 @@ class _Parser(HTMLParser):
         self.out: list[str] = []
         self.hidden_chars = 0
         self._href: str | None = None
+        self.elements = 0
+        # сколько открытых предков несут ключ (.класс, #id, тег) — для отсева правил без перебора предков
+        self.ancestor_keys: dict[str, int] = defaultdict(int)
+
+    def _push(self, frame: _Frame) -> None:
+        self.stack.append(frame)
+        for key in frame.el.keys:
+            self.ancestor_keys[key] += 1
+
+    def _pop(self) -> _Frame:
+        frame = self.stack.pop()
+        for key in frame.el.keys:
+            self.ancestor_keys[key] -= 1
+        return frame
 
     def _cascade(self, el: _El, inline: str, parent: _Frame) -> dict[str, str]:
         best: dict[str, tuple[tuple[object, ...], str]] = {}
@@ -936,7 +998,7 @@ class _Parser(HTMLParser):
             if prop not in best or key > best[prop][0]:  # type: ignore[operator]
                 best[prop] = (key, value)
 
-        for rule, certain in self.styles.matching(el):
+        for rule, certain in self.styles.matching(el, self.ancestor_keys):
             for prop, value, important in rule.decls if certain else rule.hiding:
                 if not certain and prop == "font-size" and not _hiding_only(prop, value, parent.font_px):
                     continue
@@ -949,8 +1011,12 @@ class _Parser(HTMLParser):
         parent = self.stack[-1]
         a = {k.lower(): (v or "") for k, v in attrs}
         siblings = parent.el.children
-        el = _El(tag, a, parent.el, len(siblings), sum(1 for s in siblings if s.tag == tag))
+        el = _El(tag, a, parent.el, len(siblings), parent.el.type_counts.get(tag, 0))
+        parent.el.type_counts[tag] = el.type_index + 1
         siblings.append(el)
+        self.elements += 1
+        if self.elements > MAX_ELEMENTS:
+            return replace(parent, tag=tag, el=el, removed=True, details_closed=False)
         decls = self._cascade(el, a.get("style", ""), parent)
 
         variables = parent.variables
@@ -1082,7 +1148,7 @@ class _Parser(HTMLParser):
     def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
         frame = self._frame_for(tag, attrs)
         if tag not in _VOID:
-            self.stack.append(frame)
+            self._push(frame)
         if frame.removed:
             return
         if tag == "br":
@@ -1101,8 +1167,8 @@ class _Parser(HTMLParser):
         if tag in _VOID or not any(f.tag == tag for f in self.stack[1:]):
             return  # лишний закрывающий тег
         while self.stack[-1].tag != tag:
-            self.stack.pop()
-        closed = self.stack.pop()
+            self._pop()
+        closed = self._pop()
         if closed.removed:
             return
         if tag in _BLOCK:
@@ -1121,25 +1187,41 @@ class _Parser(HTMLParser):
             self.hidden_chars += len(data.strip())
 
 
+# внутри них <style> браузер не применяет (инертный или «сырой» текст) — или мы в этом не уверены
+_INERT = {"template", "noscript", "noembed", "noframes", "iframe", "svg", "math", "object", "xmp", "textarea", "title"}
+
+
 class _StyleCollector(HTMLParser):
-    """Первый проход: все <style> документа (браузер применяет их, где бы они ни стояли)."""
+    """Первый проход: все <style> документа (браузер применяет их, где бы они ни стояли).
+
+    Источник, применимость которого сомнительна (внутри <template>, нестандартный type),
+    помечается «непроверенным»: его правила смогут только прятать.
+    """
 
     def __init__(self) -> None:
         super().__init__(convert_charrefs=True)
-        self.sources: list[tuple[str, str]] = []
-        self._media: str | None = None
+        self.sources: list[tuple[str, str, bool]] = []
+        self._style: tuple[str, bool] | None = None
+        self._inert = 0
 
     def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
-        if tag == "style":
-            self._media = dict(attrs).get("media") or ""
+        if tag in _INERT:
+            self._inert += 1
+        elif tag == "style":
+            a = dict(attrs)
+            css_type = (a.get("type") or "text/css").strip().lower() in ("", "text/css")
+            self._style = (a.get("media") or "", css_type and not self._inert)
 
     def handle_endtag(self, tag: str) -> None:
-        if tag == "style":
-            self._media = None
+        if tag in _INERT:
+            self._inert = max(self._inert - 1, 0)
+        elif tag == "style":
+            self._style = None
 
     def handle_data(self, data: str) -> None:
-        if self._media is not None:
-            self.sources.append((self._media, data))
+        if self._style is not None:
+            media, certain = self._style
+            self.sources.append((media, data, certain))
 
 
 @dataclass(frozen=True)
@@ -1152,6 +1234,7 @@ _INVISIBLE_CHARS = re.compile("[\\u200b-\\u200f\\u2060-\\u2064\\ufeff\\u00ad\\u0
 
 
 def html_to_text(html: str) -> HtmlText:
+    html = html[:MAX_HTML_CHARS]
     collector = _StyleCollector()
     collector.feed(html)
     collector.close()
