@@ -1,0 +1,230 @@
+"""Сквозной сценарий через настоящий MCP-клиент и настоящий IMAP/SMTP (GreenMail в Docker).
+
+Пропускается, если Docker недоступен. Порты только на 127.0.0.1.
+"""
+
+from __future__ import annotations
+
+import json
+import shutil
+import subprocess
+import time
+import uuid
+
+import anyio
+import pytest
+from imapclient import IMAPClient
+
+from mail_mcp import credentials
+from mail_mcp.config import load_config
+
+SMTP_PORT, IMAP_PORT = 23025, 23143
+USERS = {"alice@example.com": "secret-a", "bob@uni.test": "secret-b"}
+
+CONFIG = f"""
+default = "main"
+
+[accounts.main]
+email = "alice@example.com"
+provider = "custom"
+imap_host = "127.0.0.1"
+imap_port = {IMAP_PORT}
+imap_security = "none"
+smtp_host = "127.0.0.1"
+smtp_port = {SMTP_PORT}
+smtp_security = "none"
+display_name = "Алиса Тестова"
+aliases = ["основная"]
+
+[accounts.student]
+email = "bob@uni.test"
+provider = "custom"
+imap_host = "127.0.0.1"
+imap_port = {IMAP_PORT}
+imap_security = "none"
+smtp_host = "127.0.0.1"
+smtp_port = {SMTP_PORT}
+smtp_security = "none"
+aliases = ["студенческая", "учёба"]
+signature = "--\\nБоб, группа 42"
+"""
+
+pytestmark = pytest.mark.anyio
+
+
+@pytest.fixture(scope="session")
+def anyio_backend():
+    return "asyncio"
+
+
+def _imap(email: str) -> IMAPClient:
+    client = IMAPClient("127.0.0.1", port=IMAP_PORT, ssl=False, timeout=5)
+    client.login(email, USERS[email])
+    return client
+
+
+@pytest.fixture(scope="session")
+def greenmail():
+    if not shutil.which("docker") or subprocess.run(["docker", "info"], capture_output=True).returncode:
+        pytest.skip("Docker недоступен")
+    name = f"mail-mcp-test-{uuid.uuid4().hex[:8]}"
+    users = ",".join(f"{e.split('@')[0]}:{p}@{e.split('@')[1]}" for e, p in USERS.items())
+    opts = (
+        "-Dgreenmail.setup.test.smtp -Dgreenmail.setup.test.imap -Dgreenmail.hostname=0.0.0.0 "
+        f"-Dgreenmail.users={users} -Dgreenmail.users.login=email"
+    )
+    subprocess.run(
+        ["docker", "run", "-d", "--rm", "--name", name, "-e", f"GREENMAIL_OPTS={opts}",
+         "-p", f"127.0.0.1:{SMTP_PORT}:3025", "-p", f"127.0.0.1:{IMAP_PORT}:3143",
+         "greenmail/standalone:latest"],
+        check=True, capture_output=True,
+    )
+    try:
+        deadline = time.monotonic() + 60
+        while True:
+            try:
+                for email in USERS:
+                    with _imap(email) as c:
+                        for folder in ("Sent", "Drafts"):
+                            if not c.folder_exists(folder):
+                                c.create_folder(folder)
+                break
+            except Exception:
+                if time.monotonic() > deadline:
+                    raise
+                time.sleep(0.5)
+        yield
+    finally:
+        subprocess.run(["docker", "rm", "-f", name], capture_output=True)
+
+
+@pytest.fixture
+def mail_home(tmp_path, monkeypatch, greenmail):
+    monkeypatch.setenv("MAIL_MCP_HOME", str(tmp_path))
+    (tmp_path / "accounts.toml").write_text(CONFIG, encoding="utf-8")
+    config = load_config()
+    for acc in config.accounts.values():
+        credentials.save_secret(acc, {"password": USERS[acc.email]})
+    return tmp_path
+
+
+@pytest.fixture
+async def client(mail_home):
+    from mcp import Client
+
+    from mail_mcp.server import mcp
+
+    async with Client(mcp) as c:
+        yield c
+
+
+async def call(client, tool: str, **arguments):
+    result = await client.call_tool(tool, arguments)
+    text = "".join(getattr(part, "text", "") for part in result.content)
+    if result.is_error:
+        raise AssertionError(f"{tool} failed: {text}")
+    return result.structured_content or json.loads(text)
+
+
+async def call_error(client, tool: str, **arguments) -> str:
+    result = await client.call_tool(tool, arguments)
+    assert result.is_error, f"{tool} unexpectedly succeeded"
+    return "".join(getattr(part, "text", "") for part in result.content)
+
+
+async def test_full_round_trip(client):
+    tag = uuid.uuid4().hex[:6]
+    subject = f"Привет из теста {tag}"
+
+    accounts = await call(client, "list_accounts")
+    assert accounts["default"] == "main"
+    assert {a["name"]: a["logged_in"] for a in accounts["accounts"]} == {"main": True, "student": True}
+
+    # 1. main → student; у custom-провайдера копию в «Отправленные» кладём сами
+    sent = await call(client, "send_email", account="main", to=["bob@uni.test"], subject=subject, body="Тело письма")
+    assert sent["status"] == "sent" and sent["saved_to"] == "Sent"
+    assert "Алиса Тестова" in sent["from"]
+
+    # 2. студенческий ящик видит письмо; поиск по кириллице идёт с CHARSET UTF-8
+    for _ in range(50):
+        found = await call(client, "search_emails", account="student", subject=f"теста {tag}")
+        if found["messages"]:
+            break
+        await anyio.sleep(0.2)
+    [message] = found["messages"]
+    assert message["account"] == "student" and message["unread"] and message["subject"] == subject
+
+    # маршрутизатор: алиас без учёта регистра, ё == е
+    by_alias = await call(client, "search_emails", account="Учеба", subject=f"теста {tag}")
+    assert [m["uid"] for m in by_alias["messages"]] == [message["uid"]]
+
+    # 3. чтение не снимает «непрочитанное»
+    opened = await call(client, "read_email", account="student", uid=message["uid"])
+    assert opened["body"].startswith("Тело письма") and opened["attachments"] == []
+    still_unread = await call(client, "search_emails", account="student", unread_only=True, subject=tag)
+    assert [m["uid"] for m in still_unread["messages"]] == [message["uid"]]
+
+    # 4. ответ из студенческого ящика: адресат, тема, подпись и цитата подставляются сами
+    reply = await call(client, "send_email", account="student", reply_to_uid=message["uid"], body="Получил, спасибо")
+    assert reply["to"] == "Алиса Тестова <alice@example.com>"
+    assert reply["subject"] == f"Re: {subject}"
+
+    for _ in range(50):
+        inbox = await call(client, "search_emails", account="main", subject=f"Re: {subject}")
+        if inbox["messages"]:
+            break
+        await anyio.sleep(0.2)
+    [answer] = inbox["messages"]
+    body = (await call(client, "read_email", account="main", uid=answer["uid"]))["body"]
+    assert body.index("Получил, спасибо") < body.index("Боб, группа 42") < body.index("> Тело письма")
+
+    with _imap("alice@example.com") as raw_client:  # тред: In-Reply-To указывает на исходное письмо
+        raw_client.select_folder("INBOX", readonly=True)
+        headers = raw_client.fetch([answer["uid"]], ["BODY.PEEK[HEADER.FIELDS (IN-REPLY-TO)]"])
+        raw = next(v for k, v in headers[answer["uid"]].items() if k.startswith(b"BODY["))
+        assert raw.startswith(b"In-Reply-To: <") and b"@example.com>" in raw
+
+    # 5. поиск сразу по всем ящикам, результаты слиты и отсортированы
+    both = await call(client, "search_emails", account="all", query=tag)
+    assert {m["account"] for m in both["messages"]} == {"main", "student"}
+    dates = [m["date"] for m in both["messages"]]
+    assert dates == sorted(dates, reverse=True)
+
+    # 6. флаги
+    await call(client, "mark_emails", account="main", uids=[answer["uid"]], read=True, starred=True)
+    after = await call(client, "search_emails", account="main", subject=f"Re: {subject}")
+    assert after["messages"][0]["unread"] is False and after["messages"][0]["starred"] is True
+
+    # 7. черновик и человеческие имена папок
+    draft = await call(client, "save_draft", account="student", to="alice@example.com", subject=f"Черновик {tag}", body="…")
+    assert draft["folder"] == "Drafts"
+    for folder_name in ("drafts", "черновики", "чернетки"):
+        drafts = await call(client, "search_emails", account="student", folder=folder_name, subject=tag)
+        assert len(drafts["messages"]) == 1, folder_name
+
+    folders = await call(client, "list_folders", account="all")
+    assert set(folders["folders"]) == {"main", "student"}
+
+
+async def test_errors_reach_the_model(client, mail_home):
+    missing = await call_error(client, "read_email", account="main", uid=999_999)
+    assert "UID 999999" in missing
+
+    no_recipient = await call_error(client, "send_email", account="main", body="x", subject="x")
+    assert "получател" in no_recipient
+
+    bad_folder = await call_error(client, "search_emails", account="main", folder="Несуществующая")
+    assert "Несуществующая" in bad_folder and "list_folders" in bad_folder
+
+    config = load_config()
+    credentials.save_secret(config.accounts["student"], {"password": "wrong"})
+    auth = await call_error(client, "search_emails", account="student")
+    assert "mail-mcp login student" in auth
+
+    # сбой одного ящика не ломает поиск по всем
+    partial = await call(client, "search_emails", account="all")
+    assert "student" in partial["errors"] and "main" in partial["total_matches"]
+
+    credentials.delete_secret(config.accounts["student"])
+    logged_out = await call_error(client, "list_folders", account="student")
+    assert "нет сохранённых учётных данных" in logged_out

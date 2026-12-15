@@ -1,0 +1,244 @@
+"""Конфигурация: где лежат файлы, пресеты провайдеров и загрузка accounts.toml."""
+
+from __future__ import annotations
+
+import os
+import re
+import tomllib
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any, Literal
+
+from .errors import ConfigError
+
+AuthMethod = Literal["password", "oauth"]
+Security = Literal["ssl", "starttls", "none"]
+
+_NAME_RE = re.compile(r"^[a-z0-9][a-z0-9_-]*$")
+_LOCAL_HOSTS = {"localhost", "127.0.0.1", "::1"}
+
+
+def config_dir() -> Path:
+    """~/.config/mail-mcp (или $MAIL_MCP_HOME — удобно для тестов)."""
+    if env := os.environ.get("MAIL_MCP_HOME"):
+        return Path(env).expanduser()
+    base = os.environ.get("XDG_CONFIG_HOME") or str(Path.home() / ".config")
+    return Path(base) / "mail-mcp"
+
+
+def config_path() -> Path:
+    return config_dir() / "accounts.toml"
+
+
+@dataclass(frozen=True)
+class ProviderPreset:
+    imap_host: str
+    imap_port: int
+    smtp_host: str
+    smtp_port: int
+    smtp_security: Security
+    oauth_provider: str | None  # "google" | "microsoft" | None — какой OAuth поддерживает
+    append_to_sent: bool  # True = сервер сам НЕ кладёт SMTP-письма в «Отправленные», делаем это мы
+    gmail_extensions: bool = False  # X-GM-RAW поиск в синтаксисе Gmail
+
+
+PROVIDERS: dict[str, ProviderPreset] = {
+    # Gmail и Google Workspace (в т.ч. студенческие ящики на домене вуза)
+    "gmail": ProviderPreset("imap.gmail.com", 993, "smtp.gmail.com", 465, "ssl", "google", False, True),
+    # Microsoft 365 / Outlook / Exchange Online. Пароли там отключены — только OAuth.
+    "microsoft": ProviderPreset(
+        "outlook.office365.com", 993, "smtp.office365.com", 587, "starttls", "microsoft", False
+    ),
+    "yandex": ProviderPreset("imap.yandex.ru", 993, "smtp.yandex.ru", 465, "ssl", None, True),
+    "mailru": ProviderPreset("imap.mail.ru", 993, "smtp.mail.ru", 465, "ssl", None, True),
+}
+
+
+@dataclass(frozen=True)
+class Account:
+    name: str
+    email: str
+    provider: str
+    auth: AuthMethod
+    username: str
+    imap_host: str
+    imap_port: int
+    imap_security: Security
+    smtp_host: str
+    smtp_port: int
+    smtp_security: Security
+    oauth_provider: str | None
+    append_to_sent: bool
+    gmail_extensions: bool
+    aliases: tuple[str, ...] = ()
+    display_name: str | None = None
+    signature: str | None = None
+
+
+@dataclass(frozen=True)
+class Config:
+    accounts: dict[str, Account]
+    default: str | None
+    google_client_secrets: Path | None
+    microsoft_client_id: str | None
+    microsoft_tenant: str
+    path: Path
+
+
+def _require(table: dict[str, Any], key: str, where: str) -> Any:
+    if key not in table:
+        raise ConfigError(f"{where}: не хватает поля `{key}`")
+    return table[key]
+
+
+def _parse_account(name: str, raw: dict[str, Any]) -> Account:
+    where = f"[accounts.{name}]"
+    if not _NAME_RE.match(name):
+        raise ConfigError(f"{where}: имя аккаунта — только латиница в нижнем регистре, цифры, '-' и '_'")
+
+    email = str(_require(raw, "email", where)).strip()
+    if "@" not in email:
+        raise ConfigError(f"{where}: `email` не похож на адрес: {email!r}")
+
+    provider = str(raw.get("provider", "custom"))
+    preset = PROVIDERS.get(provider)
+    if preset is None and provider != "custom":
+        known = ", ".join([*PROVIDERS, "custom"])
+        raise ConfigError(f"{where}: неизвестный provider {provider!r}; варианты: {known}")
+
+    auth = raw.get("auth", "password")
+    if auth not in ("password", "oauth"):
+        raise ConfigError(f"{where}: `auth` должен быть \"password\" или \"oauth\"")
+
+    def pick(key: str, preset_value: Any) -> Any:
+        if key in raw:
+            return raw[key]
+        if preset is not None:
+            return preset_value
+        return _require(raw, key, where)  # для custom хосты обязательны
+
+    imap_host = pick("imap_host", preset and preset.imap_host)
+    smtp_host = pick("smtp_host", preset and preset.smtp_host)
+    imap_port = int(raw.get("imap_port", preset.imap_port if preset else 993))
+    smtp_port = int(raw.get("smtp_port", preset.smtp_port if preset else 465))
+    default_smtp_sec = preset.smtp_security if preset else ("ssl" if smtp_port == 465 else "starttls")
+    imap_security = raw.get("imap_security", "ssl")
+    smtp_security = raw.get("smtp_security", default_smtp_sec)
+
+    for label, sec, host in (("imap", imap_security, imap_host), ("smtp", smtp_security, smtp_host)):
+        if sec not in ("ssl", "starttls", "none"):
+            raise ConfigError(f"{where}: `{label}_security` = ssl | starttls | none")
+        if sec == "none" and host not in _LOCAL_HOSTS:
+            raise ConfigError(f"{where}: `{label}_security = \"none\"` разрешено только для localhost")
+    if imap_security == "starttls":
+        raise ConfigError(f"{where}: для IMAP поддерживается только ssl (порт 993)")
+
+    oauth_provider = raw.get("oauth_provider", preset.oauth_provider if preset else None)
+    if auth == "oauth" and oauth_provider not in ("google", "microsoft"):
+        raise ConfigError(
+            f"{where}: auth = \"oauth\" требует oauth_provider = \"google\" или \"microsoft\" "
+            "(для gmail/microsoft он подставляется сам)"
+        )
+
+    aliases = raw.get("aliases", [])
+    if not isinstance(aliases, list) or not all(isinstance(a, str) for a in aliases):
+        raise ConfigError(f"{where}: `aliases` — список строк")
+
+    return Account(
+        name=name,
+        email=email,
+        provider=provider,
+        auth=auth,
+        username=str(raw.get("username", email)),
+        imap_host=imap_host,
+        imap_port=imap_port,
+        imap_security=imap_security,
+        smtp_host=smtp_host,
+        smtp_port=smtp_port,
+        smtp_security=smtp_security,
+        oauth_provider=oauth_provider if auth == "oauth" else None,
+        append_to_sent=bool(raw.get("append_to_sent", preset.append_to_sent if preset else True)),
+        gmail_extensions=bool(raw.get("gmail_extensions", preset.gmail_extensions if preset else False)),
+        aliases=tuple(aliases),
+        display_name=raw.get("display_name"),
+        signature=raw.get("signature"),
+    )
+
+
+def load_config(path: Path | None = None) -> Config:
+    path = path or config_path()
+    if not path.exists():
+        raise ConfigError(f"Нет файла конфигурации {path}. Создай его командой `mail-mcp init`.")
+    try:
+        data = tomllib.loads(path.read_text(encoding="utf-8"))
+    except tomllib.TOMLDecodeError as e:
+        raise ConfigError(f"{path}: ошибка TOML: {e}") from e
+
+    raw_accounts = data.get("accounts") or {}
+    if not raw_accounts:
+        raise ConfigError(f"{path}: не описано ни одного [accounts.<имя>]")
+    accounts = {name: _parse_account(name, raw) for name, raw in raw_accounts.items()}
+
+    default = data.get("default")
+    if default is not None and default not in accounts:
+        raise ConfigError(f"{path}: default = {default!r}, но такого аккаунта нет")
+
+    oauth = data.get("oauth", {})
+    google = oauth.get("google", {})
+    microsoft = oauth.get("microsoft", {})
+    secrets = google.get("client_secrets_file")
+
+    return Config(
+        accounts=accounts,
+        default=default,
+        google_client_secrets=Path(secrets).expanduser() if secrets else None,
+        microsoft_client_id=microsoft.get("client_id"),
+        microsoft_tenant=microsoft.get("tenant", "common"),
+        path=path,
+    )
+
+
+EXAMPLE_CONFIG = """\
+# Конфигурация mail-mcp. Документация: README.md в репозитории.
+#
+# default — ящик для поиска/просмотра, когда Claude не указал, с каким работать.
+default = "main"
+
+# --- OAuth-клиенты (нужны только аккаунтам с auth = "oauth") ---------------------
+[oauth.google]
+# JSON «OAuth client ID → Desktop app» из Google Cloud Console
+client_secrets_file = "~/.config/mail-mcp/google_client_secret.json"
+
+# [oauth.microsoft]
+# client_id = "00000000-0000-0000-0000-000000000000"   # App registration в Entra ID
+# tenant = "organizations"                              # или "common" / id тенанта вуза
+
+# --- Ящики ------------------------------------------------------------------------
+[accounts.main]
+email = "you@gmail.com"
+provider = "gmail"            # gmail | microsoft | yandex | mailru | custom
+auth = "oauth"                # oauth | password (пароль приложения)
+display_name = "Имя Фамилия"
+aliases = ["основная", "личная", "personal"]
+
+[accounts.student]
+email = "you@student.university.edu"
+provider = "gmail"            # студенческий Google Workspace — тоже gmail
+auth = "password"
+display_name = "Имя Фамилия"
+aliases = ["студенческая", "учёба", "uni"]
+signature = \"\"\"
+--
+Имя Фамилия, группа ИВТ-21
+\"\"\"
+
+# Свой сервер вуза:
+# [accounts.uni-mail]
+# email = "ivanov@mail.university.edu"
+# provider = "custom"
+# imap_host = "mail.university.edu"   # порт 993, SSL
+# smtp_host = "mail.university.edu"
+# smtp_port = 587                     # 465 → ssl, 587 → starttls
+# auth = "password"
+# username = "ivanov"                 # если логин не совпадает с адресом
+"""

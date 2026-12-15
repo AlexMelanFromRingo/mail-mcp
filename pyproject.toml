@@ -1,0 +1,45 @@
+[project]
+name = "mail-mcp"
+version = "0.1.0"
+description = "One MCP server for all your mailboxes: Claude reads, searches and sends mail across Gmail, Google Workspace, Microsoft 365 and any IMAP/SMTP account."
+readme = "README.md"
+authors = [
+    { name = "Alex Melan", email = "59925151+AlexMelanFromRingo@users.noreply.github.com" }
+]
+requires-python = ">=3.13"
+license = "MIT"
+license-files = ["LICENSE"]
+keywords = ["mcp", "model-context-protocol", "claude", "email", "gmail", "imap", "smtp", "oauth2"]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Environment :: Console",
+    "Intended Audience :: End Users/Desktop",
+    "Operating System :: OS Independent",
+    "Programming Language :: Python :: 3.13",
+    "Programming Language :: Python :: 3.14",
+    "Topic :: Communications :: Email",
+    "Topic :: Communications :: Email :: Post-Office :: IMAP",
+]
+dependencies = [
+    "google-auth-oauthlib>=1.2",
+    "imapclient>=3.0",
+    "mcp>=1.12",
+    "msal>=1.31",
+]
+
+[project.urls]
+Repository = "https://github.com/AlexMelanFromRingo/mail-mcp"
+Issues = "https://github.com/AlexMelanFromRingo/mail-mcp/issues"
+
+[project.scripts]
+mail-mcp = "mail_mcp:main"
+
+[build-system]
+requires = ["uv_build>=0.11.14,<0.12.0"]
+build-backend = "uv_build"
+
+[dependency-groups]
+dev = [
+    "aiosmtpd>=1.4.6",
+    "pytest>=9.2.0",
+]

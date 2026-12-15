@@ -1,0 +1,10 @@
+.venv/
+__pycache__/
+*.pyc
+.pytest_cache/
+# секреты живут в ~/.config/mail-mcp, но на всякий случай:
+*client_secret*.json
+credentials/
+# локальная память сессий Claude Code
+.remember/
+dist/

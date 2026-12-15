@@ -1,0 +1,227 @@
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="assets/banner-dark.svg">
+  <img alt="mail-mcp: лінія Claude розходиться на чотири лінії скриньок — main (Gmail), student (Google Workspace), work (Microsoft 365) і uni (IMAP / SMTP)" src="assets/banner-light.svg" width="100%">
+</picture>
+
+[English](README.md) &nbsp;|&nbsp; **Українська** &nbsp;|&nbsp; [Русский](README.ru.md)
+
+[![tests](https://img.shields.io/github/actions/workflow/status/AlexMelanFromRingo/mail-mcp/ci.yml?branch=main&style=flat-square&label=tests&labelColor=17233F)](https://github.com/AlexMelanFromRingo/mail-mcp/actions/workflows/ci.yml)
+[![python](https://img.shields.io/badge/python-3.13%2B-2D5BE3?style=flat-square&labelColor=17233F)](pyproject.toml)
+[![MCP](https://img.shields.io/badge/MCP_SDK-2.x-0C9B72?style=flat-square&labelColor=17233F)](https://modelcontextprotocol.io)
+[![license](https://img.shields.io/badge/license-MIT-E3A008?style=flat-square&labelColor=17233F)](LICENSE)
+[![mailboxes](https://img.shields.io/badge/Gmail_%7C_Workspace_%7C_M365_%7C_IMAP-9146C9?style=flat-square&labelColor=17233F&label=mailboxes)](#вхід)
+
+Вбудований конектор Gmail у Claude бачить лише той Google-акаунт, під яким ти увійшов.
+**mail-mcp** — локальний MCP-сервер, який тримає всі твої скриньки (особистий Gmail,
+студентський Google Workspace, Microsoft 365, поштовий сервер університету) і дає Claude
+обрати потрібну за назвою чи псевдонімом або шукати одразу в усіх.
+
+> *«Що нового в студентській пошті за тиждень?»*
+> *«Знайди в усіх скриньках листи про сесію.»*
+> *«Відповідай викладачеві зі студентської, що прийду в четвер.»*
+
+## Що вміє Claude
+
+| Інструмент | Що робить |
+|---|---|
+| `list_accounts` | Показує скриньки, їхні псевдоніми, стан входу і скриньку за замовчуванням |
+| `search_emails` | Шукає в одній скриньці або в усіх (`"all"`) паралельно, нові згори. У Gmail розуміє його синтаксис: `from:dean has:attachment newer_than:7d` |
+| `read_email` | Повертає текст листа (HTML перетворюється на текст) і список вкладень. Лист лишається непрочитаним |
+| `send_email` | Надсилає новий лист або відповідь у гілку: з `reply_to_uid` адресат, тема `Re:`, цитата й підпис підставляються самі |
+| `save_draft` | Те саме, що `send_email`, але кладе лист у «Чернетки», щоб ти надіслав його сам |
+| `mark_emails` | Позначає листи прочитаними чи непрочитаними, ставить і знімає зірочку |
+| `list_folders` | Показує теки й мітки, позначаючи надіслані, чернетки, спам і кошик |
+
+Теки називаються по-людськи, `inbox`, `sent`, `drafts`, `spam`, `trash`, `all`, `starred`
+або українською («вхідні», «надіслані», «чернетки», «кошик»), а сервер знаходить справжні,
+наприклад `[Gmail]/Надіслані` чи `Sent Items`.
+
+## Швидкий старт
+
+Потрібні [uv](https://docs.astral.sh/uv/) і Python 3.13+.
+
+1. **Встанови**
+   ```bash
+   git clone https://github.com/AlexMelanFromRingo/mail-mcp.git ~/mail-mcp
+   cd ~/mail-mcp && uv sync
+   ```
+2. **Опиши скриньки.** `uv run mail-mcp init` створить `~/.config/mail-mcp/accounts.toml`,
+   впиши туди свої адреси:
+   ```toml
+   default = "main"
+
+   [accounts.main]
+   email = "you@gmail.com"
+   provider = "gmail"          # gmail | microsoft | yandex | mailru | custom
+   auth = "oauth"              # oauth | password (пароль застосунку)
+   aliases = ["основна", "особиста"]
+
+   [accounts.student]
+   email = "you@student.university.edu"
+   provider = "gmail"          # студентський Google Workspace — теж gmail
+   auth = "password"
+   aliases = ["студентська", "навчання"]
+   signature = "--\nІм'я Прізвище, група КН-21"
+   ```
+3. **Увійди** в кожну скриньку і перевір їх. `check` входить по IMAP і SMTP і нічого не надсилає:
+   ```bash
+   uv run mail-mcp login main
+   uv run mail-mcp login student
+   uv run mail-mcp check
+   ```
+4. **Підключи до Claude Code**
+   ```bash
+   claude mcp add mail --scope user -- uv --directory ~/mail-mcp run mail-mcp serve
+   ```
+
+## Вхід
+
+<details>
+<summary><b>Пароль застосунку (Google)</b>: найшвидший спосіб</summary>
+
+1. Увімкни двоетапну перевірку в Google-акаунті.
+2. Створи пароль на <https://myaccount.google.com/apppasswords>.
+3. Виконай `uv run mail-mcp login <скринька>` і встав його. Пробіли можна лишити.
+
+Адміністратор університету може заборонити паролі застосунків у домені Workspace. Якщо
+сторінка видає помилку, використовуй OAuth.
+</details>
+
+<details>
+<summary><b>OAuth (Google)</b>: вхід через браузер, токени оновлюються самі</summary>
+
+1. У <https://console.cloud.google.com/> створи проєкт і увімкни **Gmail API**.
+2. **OAuth consent screen**: обери *External* і додай у **Test users** усі адреси, якими входитимеш.
+3. **Credentials → Create credentials → OAuth client ID → Desktop app**. Завантаж JSON у
+   `~/.config/mail-mcp/google_client_secret.json`.
+4. Виконай `uv run mail-mcp login <скринька>` і увійди **саме цим** акаунтом.
+
+Поки застосунок у статусі *Testing*, Google відкликає refresh-токени через **7 днів**.
+Щоб не входити наново щотижня, натисни **Publish app** на consent screen.
+Для особистого використання перевірка не потрібна: на екрані «Застосунок не перевірено»
+натисни *Додатково → Перейти*.
+
+У WSL посилання для входу друкується в терміналі. Відкрий його в браузері Windows:
+редирект на `localhost` дійде до WSL.
+</details>
+
+<details>
+<summary><b>OAuth (Microsoft 365 / Outlook)</b></summary>
+
+> Реалізовано, але ще не перевірено на реальному тенанті. Звіти вітаються.
+
+1. У <https://entra.microsoft.com/> відкрий **App registrations → New registration**.
+2. В **Authentication** увімкни **Allow public client flows**.
+3. **API permissions → APIs my organization uses → Office 365 Exchange Online → Delegated**:
+   `IMAP.AccessAsUser.All`, `SMTP.Send`.
+4. Додай клієнт до `accounts.toml`:
+   ```toml
+   [oauth.microsoft]
+   client_id = "<Application (client) ID>"
+   tenant = "organizations"
+   ```
+5. Виконай `uv run mail-mcp login <скринька>` і введи код на <https://microsoft.com/devicelogin>.
+
+У багатьох університетських тенантах стороннім застосункам потрібна згода адміністратора.
+</details>
+
+<details>
+<summary><b>Поштовий сервер університету, Ukr.net та інші</b></summary>
+
+```toml
+[accounts.uni-mail]
+email = "ivanenko@mail.university.edu"
+provider = "custom"
+imap_host = "mail.university.edu"   # порт 993, TLS
+smtp_host = "mail.university.edu"
+smtp_port = 587                     # 465 — TLS, 587 — STARTTLS
+auth = "password"
+username = "ivanenko"               # якщо логін не збігається з адресою
+```
+
+Для таких серверів mail-mcp сам зберігає копію надісланого листа в «Надіслані».
+Якщо з'являться дублікати, постав `append_to_sent = false`.
+</details>
+
+## Як це працює
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant C as Claude
+    participant M as mail-mcp
+    participant S as студентська скринька
+    C->>M: search_emails(account="студентська", query="сесія")
+    M->>M: маршрутизатор: псевдонім → student
+    M->>S: вхід по IMAP (пароль застосунку або XOAUTH2), SEARCH
+    S-->>M: UID і заголовки
+    M-->>C: нові згори, у кожного листа скринька й тека
+    C->>M: send_email(account="student", reply_to_uid=42, body="…")
+    M->>S: SMTP: In-Reply-To, References, цитата, підпис
+    M-->>C: надіслано: кому, тема
+```
+
+- **Один транспорт.** З усіма провайдерами сервер працює по IMAP і SMTP. OAuth-токени передаються
+  через вхід `XOAUTH2`, тож Gmail, Microsoft 365 і сервер університету відрізняються лише налаштуваннями.
+- **Сувора маршрутизація.** Скринька знаходиться лише за точною назвою, псевдонімом чи адресою
+  (без урахування регістру). Якщо скриньку не вказано, читання йде з `default`, а надсилання — ніколи.
+- **`"all"` опитує всі скриньки паралельно.** Скринька, що зламалася, потрапляє в `errors`,
+  решта все одно повертають результати.
+- **UID прив'язаний до скриньки й теки.** Читаючи лист чи відповідаючи на нього, Claude передає назад і те, і те.
+
+## Рекомендовані дозволи
+
+Нехай Claude читає без питань, а кожен лист, який він надсилає, ти підтверджуєш. Додай у `~/.claude/settings.json`:
+
+```json
+{
+  "permissions": {
+    "allow": [
+      "mcp__mail__list_accounts",
+      "mcp__mail__list_folders",
+      "mcp__mail__search_emails",
+      "mcp__mail__read_email"
+    ]
+  }
+}
+```
+
+`send_email` і `save_draft` — окремі інструменти: чернетки можна дозволити назавжди й водночас підтверджувати кожне надсилання.
+
+## Де зберігаються секрети
+
+| Шлях | Що всередині |
+|---|---|
+| `~/.config/mail-mcp/accounts.toml` | Налаштування скриньок, без секретів |
+| `~/.config/mail-mcp/credentials/<скринька>.json` | Пароль застосунку або OAuth-токени, права `0600` |
+
+Видалити облікові дані скриньки: `mail-mcp logout <скринька>`. Відкликати доступ Google:
+<https://myaccount.google.com/permissions>. Scope Google — `https://mail.google.com/`, повний
+доступ до скриньки: вужчого scope для IMAP у Gmail немає.
+
+## Розробка
+
+```bash
+uv run pytest    # юніт-тести та інтеграційні на GreenMail у Docker
+```
+
+Без Docker інтеграційні тести пропускаються. З ним вони піднімають одноразовий IMAP/SMTP-сервер,
+ганяють справжні листи між двома скриньками через MCP-клієнт і перевіряють пошук, гілки,
+кирилицю, чернетки й тексти помилок.
+
+```
+src/mail_mcp/
+├── config.py       accounts.toml, пресети провайдерів
+├── credentials.py  зберігання секретів, OAuth Google і Microsoft
+├── router.py       яку скриньку мав на увазі Claude
+├── imap.py         теки, пошук, читання, прапорці
+├── smtp.py         надсилання
+├── compose.py      розбір вхідних, збирання відповідей
+├── server.py       MCP-інструменти
+└── cli.py          mail-mcp init | login | check | serve
+```
+
+## Ліцензія
+
+[MIT](LICENSE). У банері використано шрифт [Overpass](https://github.com/RedHatOfficial/Overpass)
+за ліцензією [SIL Open Font License](assets/OFL-Overpass.txt).
