@@ -35,6 +35,7 @@
 | `move_emails` | Переносит письма в другую папку: `trash`, `spam`, `inbox` или любую из `list_folders` |
 | `archive_emails` | Убирает письма из «Входящих», не удаляя: Gmail снимает ярлык «Входящие», остальные серверы переносят их в папку «Архив» |
 | `list_folders` | Показывает папки и ярлыки, отмечая отправленные, черновики, спам и корзину |
+| `semantic_search` | Ищет письма по смыслу во всех ящиках, на любом языке (см. [Поиск по смыслу](#поиск-по-смыслу)) |
 
 Папки называются по-человечески, `inbox`, `sent`, `drafts`, `spam`, `trash`, `archive`, `all`, `starred`
 или по-русски («отправленные», «черновики»), а сервер находит настоящие,
@@ -188,6 +189,38 @@ username = "ivanov"                 # если логин не совпадае�
 Если появятся дубли, поставь `append_to_sent = false`.
 </details>
 
+## Поиск по смыслу
+
+`search_emails` ищет слова. `semantic_search` ищет, о чём письмо: по запросу *«когда пересдача»* найдётся
+*«Экзамен переносится на понедельник»*, а по *«счёт за декабрь»* — английский *Invoice for December*.
+
+```bash
+uv sync --extra semantic      # локальная модель, при первом запуске около 0.2 ГБ
+uv run mail-mcp index         # входящие и отправленные, до 2000 писем в папке
+```
+
+Время от времени запускай `mail-mcp index` снова или пусть Claude передаёт `refresh=true`, чтобы
+подхватить новые письма. Настройки — в `accounts.toml`:
+
+```toml
+[semantic]
+provider = "local"            # local | voyage
+model = "sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2"
+folders = ["inbox", "sent"]
+max_per_folder = 2000
+```
+
+- **`local`** (по умолчанию) запускает многоязычную модель на твоём компьютере через
+  [fastembed](https://github.com/qdrant/fastembed). Текст писем никуда не уходит. Качество выше, а
+  скачивать больше у `paraphrase-multilingual-mpnet-base-v2` (1 ГБ) и `intfloat/multilingual-e5-large` (2.2 ГБ).
+- **`voyage`** использует [Voyage AI](https://www.mongodb.com/docs/voyageai/) (по умолчанию `voyage-4`):
+  `uv sync --extra voyage`, затем передай серверу ключ через `claude mcp add … -e VOYAGE_API_KEY=…`.
+  **Тема, отправитель и первые 2000 символов каждого проиндексированного письма уходят в Voyage AI.**
+
+Индекс хранит ящик, папку, uid, дату, отправителя, тему и вектор каждого письма, но не его текст, —
+в `~/.config/mail-mcp/index/semantic.db` (права `0600`). После смены модели его нужно пересобрать:
+`mail-mcp index --rebuild`.
+
 ## Как это работает
 
 ```mermaid
@@ -269,7 +302,8 @@ sequenceDiagram
       "mcp__mail__list_folders",
       "mcp__mail__search_emails",
       "mcp__mail__read_email",
-      "mcp__mail__read_attachment"
+      "mcp__mail__read_attachment",
+      "mcp__mail__semantic_search"
     ]
   }
 }
@@ -285,6 +319,7 @@ sequenceDiagram
 |---|---|
 | `~/.config/mail-mcp/accounts.toml` | Настройки ящиков, без секретов |
 | `~/.config/mail-mcp/credentials/<ящик>.json` | Пароль приложения или OAuth-токены, права `0600` |
+| `~/.config/mail-mcp/index/semantic.db` | Индекс поиска по смыслу: темы, отправители, даты и векторы, права `0600` |
 | `~/.config/mail-mcp/credentials/<ящик>.json.enc` | То же самое в зашифрованном виде, при `[secrets] backend = "keyring"` |
 
 Удалить учётные данные ящика: `mail-mcp logout <ящик>`. Отозвать доступ Google:
@@ -330,9 +365,10 @@ src/mail_mcp/
 ├── smtp.py         отправка
 ├── compose.py      разбор входящих, сборка ответов
 ├── attachments.py  чтение, сохранение и отправка файлов
+├── semantic.py     поиск по смыслу: эмбеддинги и локальный индекс
 ├── htmltext.py     HTML в текст без скрытого текста
 ├── server.py       MCP-инструменты
-└── cli.py          mail-mcp init | login | check | secrets | serve
+└── cli.py          mail-mcp init | login | check | index | secrets | serve
 ```
 
 ## Лицензия

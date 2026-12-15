@@ -1,4 +1,4 @@
-"""Командная строка: mail-mcp [serve|init|accounts|login|logout|check|secrets]."""
+"""Командная строка: mail-mcp [serve|init|accounts|login|logout|check|secrets|index]."""
 
 from __future__ import annotations
 
@@ -84,6 +84,21 @@ def cmd_check(name: str | None) -> None:
         sys.exit(1)
 
 
+def cmd_index(name: str | None, rebuild: bool) -> None:
+    from . import semantic
+
+    config = load_config()
+    accounts = [_get(config, name)] if name else list(config.accounts.values())
+    settings = config.semantic
+    print(f"Индексирую {', '.join(settings.folders)} (до {settings.max_per_folder} писем в папке), "
+          f"модель: {semantic.make_embedder(config).name}", flush=True)
+    added = semantic.update(config, accounts, rebuild=rebuild, progress=lambda line: print(f"  {line}", flush=True))
+    with semantic.open_index() as index:
+        total = index.stats()
+    for acc in accounts:
+        print(f"✓ {acc.name}: +{added.get(acc.name, 0)}, всего в индексе {total.get(acc.name, 0)}")
+
+
 def cmd_secrets_migrate() -> None:
     from .credentials import migrate_secrets
 
@@ -102,6 +117,9 @@ def main(argv: list[str] | None = None) -> None:
     sub.add_parser("login", help="войти в ящик (пароль приложения или OAuth)").add_argument("account")
     sub.add_parser("logout", help="удалить сохранённые учётные данные").add_argument("account")
     sub.add_parser("check", help="проверить вход в ящик (ничего не отправляет)").add_argument("account", nargs="?")
+    index = sub.add_parser("index", help="обновить индекс семантического поиска")
+    index.add_argument("account", nargs="?")
+    index.add_argument("--rebuild", action="store_true", help="пересчитать всё заново")
     secrets = sub.add_parser("secrets", help="хранилище учётных данных")
     secrets.add_argument("action", choices=["migrate"], help="migrate — переложить секреты в backend из [secrets]")
     args = parser.parse_args(argv)
@@ -125,6 +143,8 @@ def main(argv: list[str] | None = None) -> None:
                 cmd_check(args.account)
             case "secrets":
                 cmd_secrets_migrate()
+            case "index":
+                cmd_index(args.account, args.rebuild)
     except MailError as e:
         print(f"Ошибка: {e}", file=sys.stderr)
         sys.exit(1)

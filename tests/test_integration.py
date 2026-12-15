@@ -357,3 +357,42 @@ async def test_attachments_round_trip(client, mail_home, tmp_path_factory):
     assert first["saved_to"] == str(downloads / "отчёт.html")
     assert second["saved_to"] == str(downloads / "отчёт (1).html")
     assert "Итоги семестра" in (downloads / "отчёт.html").read_text(encoding="utf-8")
+
+
+async def test_semantic_index_over_imap(client, monkeypatch):
+    import hashlib
+    import re
+
+    from mail_mcp import semantic
+
+    class WordHash:
+        name = "test:wordhash"
+
+        def documents(self, texts):
+            vectors = []
+            for text in texts:
+                vector = [0.0] * 64
+                for word in re.findall(r"\w+", text.lower()):
+                    vector[int(hashlib.md5(word[:5].encode()).hexdigest(), 16) % 64] += 1
+                vectors.append(vector)
+            return semantic._normalize(vectors)
+
+        def query(self, text):
+            return self.documents([text])[0]
+
+    monkeypatch.setattr(semantic, "make_embedder", lambda config: WordHash())
+    tag = uuid.uuid4().hex[:6]
+    now = datetime.now().astimezone()
+    for subject, body in ((f"{tag} пересдача", "Пересдача экзамена назначена на понедельник"),
+                          (f"{tag} столовая", "Меню столовой на неделю")):
+        msg = EmailMessage()
+        msg["From"], msg["To"], msg["Subject"] = "dean@uni.test", "bob@uni.test", subject
+        msg.set_content(body)
+        with _imap("bob@uni.test") as c:
+            c.append("INBOX", msg.as_bytes(), msg_time=now)
+
+    found = await call(client, "semantic_search", query="когда пересдача экзамена", account="student", refresh=True)
+    best = found["messages"][0]
+    assert best["subject"] == f"{tag} пересдача" and isinstance(best["uid"], int)
+    opened = await call(client, "read_email", account="student", uid=best["uid"], folder=best["folder"])
+    assert "понедельник" in opened["body"]

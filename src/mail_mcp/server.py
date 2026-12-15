@@ -41,6 +41,8 @@ Mail router: several mailboxes (Gmail, Google Workspace, Microsoft 365, any IMAP
 - Call list_accounts first: it shows account names, emails, aliases and the default one.
   The user refers to mailboxes by alias ("студенческая", "основная") — pass that as `account`.
 - search_emails / list_folders accept account="all" to look at every mailbox at once.
+- semantic_search finds mail by meaning ("письма про перенос экзамена") when exact words are unknown;
+  it needs the index built with `mail-mcp index`. If it says the index is empty, tell the user so.
 - A uid is only meaningful together with the account AND folder it came from. Always pass both
   back unchanged to read_email, read_attachment, mark_emails, move_emails and reply_to_uid.
   IMAP uids are numbers and change when a message is moved; Gmail API and Microsoft Graph ids are
@@ -360,6 +362,30 @@ def save_attachment(
     if "warning" in info:
         result["warning"] = info["warning"]
     return result
+
+
+@mcp.tool(annotations=READ_ONLY)
+@_tool_errors
+def semantic_search(
+    query: Annotated[str, Field(min_length=2, description='What the mail is about, in any language: "перенос экзамена"')],
+    account: Annotated[
+        str | None, Field(description='Account name, alias or email; omitted or "all" = every indexed mailbox')
+    ] = None,
+    limit: Annotated[int, Field(ge=1, le=50)] = 10,
+    refresh: Annotated[bool, Field(description="Index new mail first (slower; up to 300 messages)")] = False,
+) -> dict[str, Any]:
+    """Find messages by meaning rather than exact words, across mailboxes, best match first.
+
+    Uses the local index built by `mail-mcp index`; returns summaries with a similarity score.
+    Open a result with read_email (same account, folder and uid). Use search_emails for exact
+    senders, dates or Gmail operators."""
+    from . import semantic
+
+    config = load_config()
+    accounts = router.resolve_many(config, account or "all")
+    if refresh:
+        semantic.update(config, accounts, max_new=300)
+    return {"messages": semantic.search(config, query, accounts, limit), "index_updated": semantic.freshness()}
 
 
 # --- изменения в ящике -------------------------------------------------------------

@@ -85,6 +85,17 @@ class Account:
 
 
 @dataclass(frozen=True)
+class SemanticConfig:
+    """[semantic]: чем считать эмбеддинги и какие папки индексировать."""
+
+    provider: Literal["local", "voyage"] = "local"
+    model: str | None = None  # None — модель по умолчанию для провайдера
+    folders: tuple[str, ...] = ("inbox", "sent")
+    max_per_folder: int = 2000
+    endpoint: str = "https://ai.mongodb.com/v1/embeddings"
+
+
+@dataclass(frozen=True)
 class Config:
     accounts: dict[str, Account]
     default: str | None
@@ -96,6 +107,7 @@ class Config:
     # откуда разрешено прикладывать файлы к исходящим (защита от «приложи ~/.ssh/id_rsa»)
     attachment_dirs: tuple[Path, ...] = ()
     secrets_backend: Literal["file", "keyring"] = "file"
+    semantic: SemanticConfig = field(default_factory=SemanticConfig)
 
 
 def _require(table: dict[str, Any], key: str, where: str) -> Any:
@@ -231,6 +243,7 @@ def load_config(path: Path | None = None) -> Config:
     backend = (data.get("secrets") or {}).get("backend", "file")
     if backend not in ("file", "keyring"):
         raise ConfigError(f"{path}: [secrets] backend = file | keyring")
+    semantic = _semantic(path, data.get("semantic") or {})
 
     return Config(
         accounts=accounts,
@@ -242,7 +255,26 @@ def load_config(path: Path | None = None) -> Config:
         download_dir=download_dir,
         attachment_dirs=tuple(Path(d).expanduser() for d in [*attachment_dirs, str(download_dir)]),
         secrets_backend=backend,
+        semantic=semantic,
     )
+
+
+def _semantic(path: Path, raw: dict[str, Any]) -> SemanticConfig:
+    where = f"{path} [semantic]"
+    provider = raw.get("provider", "local")
+    if provider not in ("local", "voyage"):
+        raise ConfigError(f"{where}: provider = local | voyage")
+    folders = raw.get("folders", ["inbox", "sent"])
+    if not isinstance(folders, list) or not folders or not all(isinstance(f, str) and f for f in folders):
+        raise ConfigError(f"{where}: folders — непустой список папок")
+    limit = raw.get("max_per_folder", 2000)
+    if not isinstance(limit, int) or not 1 <= limit <= 100_000:
+        raise ConfigError(f"{where}: max_per_folder — число от 1 до 100000")
+    endpoint = str(raw.get("endpoint", SemanticConfig.endpoint))
+    if not endpoint.startswith("https://"):
+        raise ConfigError(f"{where}: endpoint должен начинаться с https://")
+    model = raw.get("model")
+    return SemanticConfig(provider, str(model) if model else None, tuple(folders), limit, endpoint)
 
 
 EXAMPLE_CONFIG = """\
@@ -266,6 +298,12 @@ client_secrets_file = "~/.config/mail-mcp/google_client_secret.json"
 
 # [secrets]
 # backend = "keyring"         # шифровать токены ключом из системного keyring (uv sync --extra keyring)
+
+# [semantic]                  # поиск по смыслу: uv sync --extra semantic, затем mail-mcp index
+# provider = "local"          # local — модель на этой машине; voyage — Voyage AI (текст писем уходит в их API)
+# model = "sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2"   # для voyage: "voyage-4"
+# folders = ["inbox", "sent"]
+# max_per_folder = 2000
 
 # --- Ящики ------------------------------------------------------------------------
 [accounts.main]

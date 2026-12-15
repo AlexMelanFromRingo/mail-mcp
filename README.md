@@ -35,6 +35,7 @@ and lets Claude pick one by name or alias, or search every one of them at once.
 | `move_emails` | Moves messages to another folder: `trash`, `spam`, `inbox` or any folder from `list_folders` |
 | `archive_emails` | Takes messages out of the inbox without deleting them: Gmail drops the Inbox label, other servers move them to the Archive folder |
 | `list_folders` | Lists folders and labels, with sent, drafts, spam and trash marked |
+| `semantic_search` | Finds messages by meaning across mailboxes, in any language (see [Search by meaning](#search-by-meaning)) |
 
 Folders have plain names, `inbox`, `sent`, `drafts`, `spam`, `trash`, `archive`, `all`, `starred`,
 which the server maps to the provider's real ones, like `[Gmail]/Sent Mail` or `Sent Items`,
@@ -185,6 +186,40 @@ For these servers mail-mcp saves a copy of each sent message to Sent itself. If 
 duplicates, set `append_to_sent = false`.
 </details>
 
+## Search by meaning
+
+`search_emails` finds words. `semantic_search` finds what a message is about: *"when is the exam retake"*
+finds *"Пересдача назначена на понедельник"*, and *"December invoice"* finds a Russian «счёт за декабрь».
+
+```bash
+uv sync --extra semantic      # local model, about 0.2 GB on first run
+uv run mail-mcp index         # inbox and sent, up to 2000 messages per folder
+```
+
+Run `mail-mcp index` again now and then, or let Claude pass `refresh=true` to pick up new mail.
+The settings live in `accounts.toml`:
+
+```toml
+[semantic]
+provider = "local"            # local | voyage
+model = "sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2"
+folders = ["inbox", "sent"]
+max_per_folder = 2000
+```
+
+- **`local`** (the default) runs a multilingual model on your machine through
+  [fastembed](https://github.com/qdrant/fastembed). Mail text never leaves the computer.
+  For better quality at a larger download, try `paraphrase-multilingual-mpnet-base-v2` (1 GB) or
+  `intfloat/multilingual-e5-large` (2.2 GB).
+- **`voyage`** uses [Voyage AI](https://www.mongodb.com/docs/voyageai/) (`voyage-4` by default):
+  `uv sync --extra voyage`, then give the server a key with
+  `claude mcp add … -e VOYAGE_API_KEY=…`. **The subject, sender and first 2000 characters of every
+  indexed message are sent to Voyage AI.**
+
+The index stores the mailbox, folder, uid, date, sender, subject and vector of each message, not its text,
+in `~/.config/mail-mcp/index/semantic.db` (mode `0600`). Changing the model rebuilds it:
+`mail-mcp index --rebuild`.
+
 ## How it works
 
 ```mermaid
@@ -265,7 +300,8 @@ Let Claude read without asking, but confirm every message it sends. Add to `~/.c
       "mcp__mail__list_folders",
       "mcp__mail__search_emails",
       "mcp__mail__read_email",
-      "mcp__mail__read_attachment"
+      "mcp__mail__read_attachment",
+      "mcp__mail__semantic_search"
     ]
   }
 }
@@ -281,6 +317,7 @@ Even with every permission bypassed, `send_email` still shows the server's own c
 |---|---|
 | `~/.config/mail-mcp/accounts.toml` | Mailbox settings, no secrets |
 | `~/.config/mail-mcp/credentials/<account>.json` | App password or OAuth tokens, file mode `0600` |
+| `~/.config/mail-mcp/index/semantic.db` | Semantic search index: subjects, senders, dates and vectors, mode `0600` |
 | `~/.config/mail-mcp/credentials/<account>.json.enc` | The same, encrypted, with `[secrets] backend = "keyring"` |
 
 Delete a mailbox's credentials with `mail-mcp logout <account>`. Revoke Google access at
@@ -326,9 +363,10 @@ src/mail_mcp/
 ├── smtp.py         sending
 ├── compose.py      parsing incoming mail, building replies
 ├── attachments.py  reading, saving and attaching files
+├── semantic.py     search by meaning: embeddings and the local index
 ├── htmltext.py     HTML to text, with hidden text removed
 ├── server.py       MCP tools
-└── cli.py          mail-mcp init | login | check | secrets | serve
+└── cli.py          mail-mcp init | login | check | index | secrets | serve
 ```
 
 ## License

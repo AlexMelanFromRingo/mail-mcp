@@ -43,6 +43,13 @@ mail-mcp = "mail_mcp:main"
 keyring = [
     "keyring>=25",
 ]
+semantic = [
+    "fastembed>=0.6",
+    "numpy>=2",
+]
+voyage = [
+    "numpy>=2",
+]
 
 [build-system]
 requires = ["uv_build>=0.11.14,<0.12.0"]
@@ -51,5 +58,6 @@ build-backend = "uv_build"
 [dependency-groups]
 dev = [
     "keyring>=25",
+    "numpy>=2",
     "pytest>=9.2.0",
 ]
