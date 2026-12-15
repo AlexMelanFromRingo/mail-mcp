@@ -152,7 +152,7 @@ sequenceDiagram
     participant M as mail-mcp
     participant S as студентська скринька
     C->>M: search_emails(account="студентська", query="сесія")
-    M->>M: маршрутизатор: псевдонім → student
+    Note over M: маршрутизатор: псевдонім → student
     M->>S: вхід по IMAP (пароль застосунку або XOAUTH2), SEARCH
     S-->>M: UID і заголовки
     M-->>C: нові згори, у кожного листа скринька й тека

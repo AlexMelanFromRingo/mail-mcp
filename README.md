@@ -150,7 +150,7 @@ sequenceDiagram
     participant M as mail-mcp
     participant S as student mailbox
     C->>M: search_emails(account="uni", query="exam")
-    M->>M: router: alias "uni" → student
+    Note over M: router: alias "uni" → student
     M->>S: IMAP login (app password or XOAUTH2), SEARCH
     S-->>M: UIDs and headers
     M-->>C: newest first, each tagged with account and folder

@@ -152,7 +152,7 @@ sequenceDiagram
     participant M as mail-mcp
     participant S as студенческий ящик
     C->>M: search_emails(account="студенческая", query="сессия")
-    M->>M: маршрутизатор: алиас → student
+    Note over M: маршрутизатор: алиас → student
     M->>S: вход по IMAP (пароль приложения или XOAUTH2), SEARCH
     S-->>M: UID и заголовки
     M-->>C: новые сверху, у каждого письма ящик и папка
