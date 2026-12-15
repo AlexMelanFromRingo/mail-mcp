@@ -300,3 +300,24 @@ def test_load_outgoing_reads_allowed_file(tmp_path):
     (tmp_path / "notes.txt").write_text("hello")
     [item] = attachments.load_outgoing([str(tmp_path / "notes.txt")], (Path(tmp_path),), ())
     assert (item.filename, item.data, item.maintype, item.subtype) == ("notes.txt", b"hello", "text", "plain")
+
+
+# --- ресурсы ----------------------------------------------------------------------
+
+
+def test_huge_hidden_column_range_is_cheap():
+    import time
+
+    cols = '<cols><col min="1" max="999999999" hidden="1"/>' + '<col min="3" max="2000000000" hidden="1"/>' * 2000 + "</cols>"
+    data = _xlsx([("S", "", cols + '<sheetData><row r="1"><c r="A1" t="s"><v>0</v></c></row></sheetData>')], [f"<t>{SECRET}</t>"])
+    started = time.perf_counter()
+    result = attachments.extract_text(_part(data, "x.xlsx"))
+    assert time.perf_counter() - started < 2
+    assert result.text == "" and result.hidden_chars == len(SECRET)
+
+
+def test_zip_budget_covers_the_whole_archive(monkeypatch):
+    monkeypatch.setattr(attachments, "MAX_ZIP_TOTAL", 5000)
+    slides = {f"ppt/slides/slide{i}.xml": _slide("x" * 1000) for i in range(1, 20)}
+    with pytest.raises(MailError, match="лимит"):
+        attachments.extract_text(_part(_zip(slides), "talk.pptx"))

@@ -733,6 +733,23 @@ def _media_applies(query: str) -> Tri:
     return _any(iter(results))
 
 
+MAX_NESTING = 3
+MAX_NESTED_SELECTOR = 2000
+
+
+def _nest(selector: str, parent: str, depth: int) -> str:
+    """Вложенный CSS (`.a { & .b {…} }`) → обычный селектор. Такие правила неуверенные: могут только прятать.
+
+    Каждый уровень вставляет весь список родительских селекторов, и длина растёт экспоненциально.
+    Глубже MAX_NESTING или длиннее лимита контекст предков отбрасывается: правило подходит большему
+    числу элементов, а неуверенное правило может только прятать, так что ошибка уходит в безопасную сторону.
+    """
+    expanded = len(selector) + max(selector.count("&"), 1) * (len(parent) + 6)
+    if depth >= MAX_NESTING or expanded > MAX_NESTED_SELECTOR:
+        return selector.replace("&", "*")
+    return selector.replace("&", f":is({parent})") if "&" in selector else f":is({parent}) {selector}"
+
+
 def _split_commas(tokens: list[Any]) -> list[list[Any]]:
     groups: list[list[Any]] = [[]]
     for token in tokens:
@@ -785,7 +802,7 @@ class _Stylesheet:
     def _walk(self, css: str, certain: bool) -> None:
         self._rules(tinycss2.parse_stylesheet(css, skip_comments=True, skip_whitespace=True), certain)
 
-    def _rules(self, nodes: Iterable[Any], certain: bool, parent: str | None = None) -> None:
+    def _rules(self, nodes: Iterable[Any], certain: bool, parent: str | None = None, depth: int = 0) -> None:
         for node in nodes:
             if node.type == "at-rule":
                 keyword, content = node.lower_at_keyword, node.content
@@ -794,23 +811,22 @@ class _Stylesheet:
                 inner = tinycss2.parse_rule_list(content, skip_comments=True, skip_whitespace=True)
                 if keyword == "media":
                     if (applies := _media_applies(tinycss2.serialize(node.prelude))) is not False:
-                        self._rules(inner, certain and applies is True, parent)
+                        self._rules(inner, certain and applies is True, parent, depth)
                 elif keyword == "layer":
-                    self._rules(inner, certain, parent)
+                    self._rules(inner, certain, parent, depth)
                 elif keyword in ("supports", "container", "scope", "document", "-moz-document", "starting-style"):
-                    self._rules(inner, False, parent)  # условие не проверить — такие правила могут только прятать
+                    self._rules(inner, False, parent, depth)  # условие не проверить — такие правила могут только прятать
                 continue  # @font-face, @keyframes, @page…
             if node.type != "qualified-rule":
                 continue
             selectors = [tinycss2.serialize(part).strip() for part in _split_commas(node.prelude)]
             if parent is not None:
-                # вложенный CSS (`.a { & .b {…} }`): разворачиваем грубо и только «на скрытие»
-                selectors = [sel.replace("&", f":is({parent})") if "&" in sel else f":is({parent}) {sel}" for sel in selectors]
+                selectors = [_nest(sel, parent, depth) for sel in selectors]
             body = tinycss2.parse_blocks_contents(node.content, skip_comments=True, skip_whitespace=True)
             self._add(selectors, _declarations_from(body), certain and parent is None)
             nested = [n for n in body if n.type in ("qualified-rule", "at-rule")]
             if nested:
-                self._rules(nested, False, ", ".join(selectors))
+                self._rules(nested, False, ", ".join(selectors), depth + 1)
 
     def _add(self, selectors: list[str], decls: list[tuple[str, str, bool]], certain: bool) -> None:
         if not decls:

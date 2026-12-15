@@ -327,3 +327,15 @@ def test_parse_recipients_keeps_display_names():
 def test_format_date_is_sortable_local_time():
     assert len(compose.format_date("Mon, 15 Dec 2026 14:03:00 +0000")) == len("2026-12-15 16:03")
     assert compose.format_date("garbage") is None  # мусор не должен попадать в сортировку
+
+
+def test_nested_css_expansion_stays_small():
+    import time
+
+    level = ", ".join(f".s{i}" for i in range(12))
+    css = "".join(f"{level} {{ " for _ in range(12)) + "display:none" + " }" * 12
+    html = f"<style>{css}</style><p class=s1>видно?</p>"
+    started = time.perf_counter()
+    result = htmltext.html_to_text(html)
+    assert time.perf_counter() - started < 2
+    assert result.text == ""  # глубокое правило без контекста предков — может только прятать

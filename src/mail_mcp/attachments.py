@@ -9,6 +9,7 @@
 
 from __future__ import annotations
 
+import bisect
 import io
 import math
 import mimetypes
@@ -17,6 +18,7 @@ import re
 import stat
 import unicodedata
 import zipfile
+from collections.abc import Iterable
 from dataclasses import dataclass
 from email.message import EmailMessage
 from pathlib import Path
@@ -30,7 +32,9 @@ from .errors import MailError
 
 MAX_PART_BYTES = 40 * 1024 * 1024
 MAX_IMAGE_BYTES = 5 * 1024 * 1024  # больше модели всё равно не отдать
-MAX_ZIP_MEMBER = 40 * 1024 * 1024  # распакованный XML внутри DOCX/XLSX/PPTX (защита от zip-бомб)
+MAX_ZIP_MEMBER = 20 * 1024 * 1024  # один распакованный XML внутри DOCX/XLSX/PPTX (защита от zip-бомб)
+MAX_ZIP_TOTAL = 60 * 1024 * 1024  # всё, что распаковано из одного документа
+MAX_OOXML_PARTS = 300  # слайдов или листов
 MAX_SEND_BYTES = 25 * 1024 * 1024  # общий лимит Gmail; у Microsoft 365 он близкий
 MAX_PDF_PAGES = 200
 
@@ -252,19 +256,34 @@ def _pdf_page(page: Any) -> tuple[str, int]:
 # --- Office (OOXML) --------------------------------------------------------------
 
 
-def _zip_xml(z: zipfile.ZipFile, name: str) -> ET.Element | None:
-    try:
-        info = z.getinfo(name)
-    except KeyError:
-        return None
-    if info.file_size > MAX_ZIP_MEMBER:
-        raise ValueError(f"{name} распаковывается в {info.file_size // 1024 // 1024} МБ")
-    with z.open(info) as f:
-        data = f.read(MAX_ZIP_MEMBER + 1)  # file_size можно подделать — читаем не больше лимита
-    if len(data) > MAX_ZIP_MEMBER:
-        raise ValueError(f"{name} слишком большой")
-    # в OOXML не бывает DTD: любая — повод отказаться (XXE, «billion laughs»)
-    return _parse_xml(data, forbid_dtd=True, forbid_entities=True, forbid_external=True)
+class _Ooxml:
+    """ZIP-контейнер Office с общим бюджетом распаковки: zip-бомба не пройдёт ни одним файлом, ни тысячей."""
+
+    def __init__(self, data: bytes) -> None:
+        self.zip = zipfile.ZipFile(io.BytesIO(data))
+        self.remaining = MAX_ZIP_TOTAL
+
+    def __enter__(self) -> _Ooxml:
+        return self
+
+    def __exit__(self, *exc: object) -> None:
+        self.zip.close()
+
+    def xml(self, name: str) -> ET.Element | None:
+        try:
+            info = self.zip.getinfo(name)
+        except KeyError:
+            return None
+        limit = min(MAX_ZIP_MEMBER, self.remaining)
+        if info.file_size > limit:
+            raise ValueError(f"{name}: распаковывается в {info.file_size // 1024 // 1024} МБ — больше лимита")
+        with self.zip.open(info) as f:
+            data = f.read(limit + 1)  # file_size можно подделать — читаем не больше лимита
+        if len(data) > limit:
+            raise ValueError(f"{name}: распакованный документ больше лимита")
+        self.remaining -= len(data)
+        # в OOXML не бывает DTD: любая — повод отказаться (XXE, «billion laughs»)
+        return _parse_xml(data, forbid_dtd=True, forbid_entities=True, forbid_external=True)
 
 
 W = "{http://schemas.openxmlformats.org/wordprocessingml/2006/main}"
@@ -295,9 +314,9 @@ def _run_props_hidden(rpr: ET.Element | None) -> bool:
 
 
 def _docx(data: bytes) -> Extracted:
-    with zipfile.ZipFile(io.BytesIO(data)) as z:
-        document = _zip_xml(z, "word/document.xml")
-        styles = _zip_xml(z, "word/styles.xml")
+    with _Ooxml(data) as z:
+        document = z.xml("word/document.xml")
+        styles = z.xml("word/styles.xml")
     if document is None:
         raise ValueError("нет word/document.xml")
     hidden_styles = set()
@@ -358,11 +377,29 @@ def _col_index(ref: str) -> int:
     return n
 
 
+class _Intervals:
+    """Скрытые столбцы как отрезки: `<col min="1" max="999999999">` не должен разворачиваться в множество."""
+
+    def __init__(self, ranges: Iterable[tuple[int, int]]) -> None:
+        merged: list[list[int]] = []
+        for lo, hi in sorted((max(lo, 1), min(hi, 16384)) for lo, hi in ranges if lo <= hi):
+            if merged and lo <= merged[-1][1] + 1:
+                merged[-1][1] = max(merged[-1][1], hi)
+            elif lo <= hi:
+                merged.append([lo, hi])
+        self.starts = [lo for lo, _ in merged]
+        self.ends = [hi for _, hi in merged]
+
+    def contains(self, value: int) -> bool:
+        i = bisect.bisect_right(self.starts, value) - 1
+        return i >= 0 and value <= self.ends[i]
+
+
 def _xlsx(data: bytes) -> Extracted:
-    with zipfile.ZipFile(io.BytesIO(data)) as z:
-        workbook = _zip_xml(z, "xl/workbook.xml")
-        rels = _zip_xml(z, "xl/_rels/workbook.xml.rels")
-        shared_xml = _zip_xml(z, "xl/sharedStrings.xml")
+    with _Ooxml(data) as z:
+        workbook = z.xml("xl/workbook.xml")
+        rels = z.xml("xl/_rels/workbook.xml.rels")
+        shared_xml = z.xml("xl/sharedStrings.xml")
         if workbook is None or rels is None:
             raise ValueError("нет xl/workbook.xml")
         targets = {r.get("Id"): r.get("Target", "") for r in rels.iter(f"{PR}Relationship")}
@@ -374,17 +411,18 @@ def _xlsx(data: bytes) -> Extracted:
                 shared.append("".join(t.text or "" for t in si.iter(f"{S}t") if id(t) not in phonetic))
         out: list[str] = []
         hidden = 0
-        for sheet in workbook.iter(f"{S}sheet"):
+        for sheet in list(workbook.iter(f"{S}sheet"))[:MAX_OOXML_PARTS]:
             target = targets.get(sheet.get(f"{R}id"), "")
             path = target.lstrip("/") if target.startswith("/") else f"xl/{target}"
-            xml = _zip_xml(z, path)
+            xml = z.xml(path)
             if xml is None:
                 continue
             sheet_hidden = sheet.get("state") in ("hidden", "veryHidden")
-            hidden_cols: set[int] = set()
-            for col in xml.iter(f"{S}col"):
-                if col.get("hidden") in ("1", "true"):
-                    hidden_cols.update(range(int(col.get("min", "0")), int(col.get("max", "0")) + 1))
+            hidden_cols = _Intervals(
+                (int(col.get("min", "0")), int(col.get("max", "0")))
+                for col in xml.iter(f"{S}col")
+                if col.get("hidden") in ("1", "true")
+            )
             rows: list[str] = []
             for row in xml.iter(f"{S}row"):
                 row_hidden = row.get("hidden") in ("1", "true")
@@ -400,7 +438,7 @@ def _xlsx(data: bytes) -> Extracted:
                             value = shared[int(value)]
                     if not value:
                         continue
-                    if sheet_hidden or row_hidden or _col_index(c.get("r", "")) in hidden_cols:
+                    if sheet_hidden or row_hidden or hidden_cols.contains(_col_index(c.get("r", ""))):
                         hidden += len(value.strip())
                     else:
                         cells.append(value)
@@ -418,13 +456,13 @@ P = "{http://schemas.openxmlformats.org/presentationml/2006/main}"
 def _pptx(data: bytes) -> Extracted:
     out: list[str] = []
     hidden = 0
-    with zipfile.ZipFile(io.BytesIO(data)) as z:
+    with _Ooxml(data) as z:
         slides = sorted(
-            (n for n in z.namelist() if re.fullmatch(r"ppt/slides/slide\d+\.xml", n)),
+            (n for n in z.zip.namelist() if re.fullmatch(r"ppt/slides/slide\d+\.xml", n)),
             key=lambda n: int(re.search(r"(\d+)", n.rsplit("/", 1)[-1]).group(1)),  # type: ignore[union-attr]
         )
-        for number, name in enumerate(slides, 1):
-            slide = _zip_xml(z, name)
+        for number, name in enumerate(slides[:MAX_OOXML_PARTS], 1):
+            slide = z.xml(name)
             if slide is None:
                 continue
             slide_hidden = slide.get("show") in ("0", "false")
