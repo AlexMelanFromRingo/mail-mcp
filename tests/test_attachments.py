@@ -5,6 +5,7 @@ from __future__ import annotations
 import io
 import os
 import zipfile
+import zlib
 from email.message import EmailMessage
 from pathlib import Path
 
@@ -179,18 +180,31 @@ def test_pptx_hidden_slides_and_shapes():
 
 
 def _pdf(content: str) -> bytes:
-    """Одна страница 612×792 с Helvetica /F1 и серой картинкой 1×1 /Im1 (растягивается матрицей cm)."""
+    """Одна страница 612×792 с Helvetica /F1 и картинками, которые растягивает матрица cm.
+
+    /Im1 — один серый пиксель; /Im2 — растр 1700×2200, как у сканера; /Im3 — такой же, но с маской
+    прозрачности (/Im1 в роли маски), то есть его может быть не видно.
+    """
     stream = content.encode("latin-1")
+    raster = zlib.compress(b"\x80" * (1700 * 2200))
     objects = [
         b"<< /Type /Catalog /Pages 2 0 R >>",
         b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
         b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents 4 0 R "
-        b"/Resources << /Font << /F1 5 0 R >> /XObject << /Im1 6 0 R >> >> >>",
+        b"/Resources << /Font << /F1 5 0 R >> /XObject << /Im1 6 0 R /Im2 7 0 R /Im3 8 0 R >> >> >>",
         b"<< /Length %d >>\nstream\n" % len(stream) + stream + b"\nendstream",
         b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>",
         (
             b"<< /Type /XObject /Subtype /Image /Width 1 /Height 1 /ColorSpace /DeviceGray /BitsPerComponent 8 "
             b"/Length 1 >>\nstream\n\x80\nendstream"
+        ),
+        (
+            b"<< /Type /XObject /Subtype /Image /Width 1700 /Height 2200 /ColorSpace /DeviceGray /BitsPerComponent 8 "
+            b"/Filter /FlateDecode /Length %d >>\nstream\n" % len(raster) + raster + b"\nendstream"
+        ),
+        (
+            b"<< /Type /XObject /Subtype /Image /Width 1700 /Height 2200 /ColorSpace /DeviceGray /BitsPerComponent 8 "
+            b"/SMask 6 0 R /Filter /FlateDecode /Length %d >>\nstream\n" % len(raster) + raster + b"\nendstream"
         ),
     ]
     out = bytearray(b"%PDF-1.4\n")
@@ -224,7 +238,7 @@ def test_pdf_hidden_text_is_removed(hidden_block):
     assert result.hidden_chars == len("HIDDENTEXT")
 
 
-SCAN = "q 612 0 0 792 0 0 cm /Im1 Do Q"  # картинка на всю страницу, как у сканера
+SCAN = "q 612 0 0 792 0 0 cm /Im2 Do Q"  # растр на всю страницу, как у сканера
 OCR = "BT 3 Tr /F1 12 Tf 72 700 Td (Prikaz o perevode) Tj 0 -20 Td (na vtoroj kurs) Tj ET"
 
 
@@ -239,8 +253,11 @@ def test_pdf_scan_ocr_layer_is_read(content):
     "image",
     [
         "",  # картинки нет вовсе
-        "q 100 0 0 50 60 690 cm /Im1 Do Q",  # логотип ровно под текстом, но страница не скан
-        "q 612 0 0 300 0 0 cm /Im1 Do Q",  # большая картинка, но текст не на ней
+        "q 100 0 0 50 60 690 cm /Im2 Do Q",  # логотип ровно под текстом, но страница не скан
+        "q 612 0 0 300 0 0 cm /Im2 Do Q",  # большая картинка, но текст не на ней
+        "q 612 0 0 792 0 0 cm /Im1 Do Q",  # белый пиксель, растянутый на страницу, — не скан
+        "q 612 0 0 792 0 0 cm /Im3 Do Q",  # растр с маской прозрачности может быть невидим
+        "q 612 0 0 792 0 0 cm /Im2 Do Q q 1 g 0 0 612 792 re f Q",  # скан закрыт белым листом
     ],
 )
 def test_pdf_invisible_text_outside_a_scan_stays_hidden(image):
@@ -255,7 +272,7 @@ def test_pdf_invisible_text_outside_a_scan_stays_hidden(image):
     [
         "0.1 0.2 0.5 rg 60 690 300 30 re f",  # тёмно-синяя шапка таблицы
         "0 0 0 1 k 60 690 m 360 690 l 360 720 l 60 720 l h f",  # чёрная плашка контуром, CMYK
-        "q 300 0 0 60 60 680 cm /Im1 Do Q",  # фото обложки
+        "q 300 0 0 60 60 680 cm /Im2 Do Q",  # фото обложки
     ],
 )
 def test_pdf_white_text_on_dark_background_is_visible(background):
@@ -264,8 +281,18 @@ def test_pdf_white_text_on_dark_background_is_visible(background):
     assert "Spisok grupp" in result.text and result.hidden_chars == 0
 
 
-def test_pdf_white_text_beside_a_dark_box_stays_hidden():
-    content = "q 0 g 60 690 100 30 re f Q q 1 g BT /F1 12 Tf 72 400 Td (HIDDENTEXT) Tj ET Q"
+@pytest.mark.parametrize(
+    "background",
+    [
+        "0 g 60 690 100 30 re f",  # тёмная плашка есть, но не под текстом
+        "0 g 0 0 612 792 re f 1 g 0 0 612 792 re f",  # тёмный лист закрыт белым
+        "q 612 0 0 792 0 0 cm /Im1 Do Q",  # растянутый пиксель — цвет неизвестен
+        "/P0 cs /Sh1 scn 0 0 612 792 re f",  # узор: яркость неизвестна
+        "/CS1 cs 1 scn 0 0 612 792 re f",  # Separation и т. п.: «1» может быть и белым
+    ],
+)
+def test_pdf_white_text_without_a_dark_background_stays_hidden(background):
+    content = f"q {background} Q q 1 g BT /F1 12 Tf 72 400 Td (HIDDENTEXT) Tj ET Q"
     result = attachments.extract_text(_part(_pdf(content), "x.pdf", "application/pdf"))
     assert "HIDDENTEXT" not in result.text and result.hidden_chars == len("HIDDENTEXT")
 

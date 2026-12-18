@@ -39,7 +39,8 @@ MAX_ZIP_TOTAL = 60 * 1024 * 1024  # всё, что распаковано из �
 MAX_OOXML_PARTS = 300  # слайдов или листов
 MAX_SEND_BYTES = 25 * 1024 * 1024  # общий лимит Gmail; у Microsoft 365 он близкий
 MAX_PDF_PAGES = 200
-MAX_PDF_SHAPES = 5000  # тёмных заливок и картинок на страницу: дальше белый текст и OCR считаются скрытыми
+MAX_PDF_SHAPES = 5000  # заливок и картинок на страницу: дальше белый текст и OCR считаются скрытыми
+MAX_PDF_CHECKS = 2_000_000  # сравнений «текст над фигурой» на документ; дальше — скрытым, а не долго
 
 IMAGE_TYPES = {"image/png", "image/jpeg", "image/gif", "image/webp"}
 DANGEROUS_SUFFIXES = {
@@ -192,8 +193,9 @@ def _pdf(data: bytes) -> Extracted:
     out: list[str] = []
     hidden = 0
     ocr = 0
+    budget = [MAX_PDF_CHECKS]
     for page in reader.pages[:MAX_PDF_PAGES]:
-        text, page_hidden, page_ocr = _pdf_page(page)
+        text, page_hidden, page_ocr = _pdf_page(page, budget)
         out.append(text + "\n\n")
         hidden += page_hidden
         ocr += page_ocr
@@ -241,31 +243,77 @@ def _inside(x: float, y: float, boxes: list[_Box], margin: float = 3) -> bool:
     return any(x0 - margin <= x <= x1 + margin and y0 - margin <= y <= y1 + margin for x0, y0, x1, y1 in boxes)
 
 
-def _pdf_page(page: Any) -> tuple[str, int, int]:
+_DEVICE_SPACES = {"/DeviceGray": 1, "/DeviceRGB": 3, "/DeviceCMYK": 4, "/CalGray": 1, "/CalRGB": 3}
+MIN_SCAN_PIXELS = 200  # картинка-подложка скана: не меньше 200×200 точек
+MIN_SCAN_DPI = 50  # и не растянутая — растянутый белый пиксель на всю страницу сканом не считается
+
+
+def _colour_space(name: Any, resources: Any) -> int | None:
+    """Число компонент, если по ним можно судить о яркости (Gray, RGB, CMYK и их ICC); иначе None."""
+    if str(name) in _DEVICE_SPACES:
+        return _DEVICE_SPACES[str(name)]
+    try:
+        space = resources["/ColorSpace"][name]
+        space = space.get_object() if hasattr(space, "get_object") else space
+        if str(space[0]) == "/ICCBased":
+            n = int(space[1].get_object()["/N"])
+            return n if n in (1, 3, 4) else None
+    except (KeyError, IndexError, TypeError, ValueError, AttributeError):
+        pass
+    return None  # Separation, Indexed, Pattern, Lab…: «1» там может значить и чёрный, и белый
+
+
+def _raster(info: Any) -> tuple[int, int] | None:
+    """Размер картинки в точках, если она непрозрачная (без масок): только такая закрывает страницу."""
+    try:
+        if any(key in info for key in ("/SMask", "/Mask", "/ImageMask", "/IM")):
+            return None
+        width = int(info.get("/Width", info.get("/W", 0)))
+        height = int(info.get("/Height", info.get("/H", 0)))
+    except (TypeError, ValueError, AttributeError):
+        return None
+    return (width, height) if width > 0 and height > 0 else None
+
+
+def _pdf_page(page: Any, budget: list[int]) -> tuple[str, int, int]:
     """Текст страницы без невидимого. Возвращает текст, число скрытых знаков и знаков из слоя OCR.
 
-    Невидимым считается: текст меньше 2 pt; за краем страницы; белый (кроме лежащего на тёмной
-    заливке или на картинке — шапки таблиц, обложки); режим отрисовки 3/7 (кроме лежащего на
-    картинке, когда картинки закрывают хотя бы половину страницы, — это слой распознавания скана).
+    Растр здесь — непрозрачная картинка от 200×200 точек и 50 dpi. Невидимым считается: текст меньше
+    2 pt; за краем страницы; белый, если под ним (по порядку рисования) не тёмная заливка и не растр —
+    так видны шапки таблиц и обложки; режим отрисовки 3/7, кроме лежащего на растре, когда растры
+    закрывают хотя бы половину страницы (слой распознавания скана). Это лучшее усилие: белую картинку-подложку сканом не отличить,
+    и текст поверх неё пройдёт с пометкой об OCR.
     """
     box = page.mediabox
     width, height = float(box.width), float(box.height)
-    state: dict[str, Any] = {"tr": 0, "fill": 0.0}
+    try:
+        resources = page["/Resources"]
+        xobjects = resources.get("/XObject", {})
+    except (KeyError, TypeError, AttributeError):
+        resources, xobjects = {}, {}
+    state: dict[str, Any] = {"tr": 0, "fill": 0.0, "space": 1}
     saved: list[dict[str, Any]] = []
     pending: list[str] = []  # вид каждого показанного куска текста, пока pypdf не отдал его в on_text
-    chunks: list[tuple[str, str, float, float]] = []  # текст, вид, x, y
+    chunks: list[tuple[str, str, float, float, int]] = []  # текст, вид, x, y, номер в порядке рисования
+    shapes: list[tuple[int, str, _Box]] = []  # номер, dark | light | raster, рамка
     path: list[list[tuple[float, float]]] = []
-    dark: list[_Box] = []
-    images: list[_Box] = []
     hidden = 0
-    try:
-        xobjects = page["/Resources"]["/XObject"]
-    except (KeyError, TypeError):
-        xobjects = {}
 
-    def remember(target: list[_Box], area: _Box) -> None:
-        if len(dark) + len(images) < MAX_PDF_SHAPES:
-            target.append(area)
+    def paint(kind: str, area: _Box) -> None:
+        if len(shapes) < MAX_PDF_SHAPES:
+            shapes.append((len(shapes) + len(chunks), kind, area))
+
+    def image(info: Any, cm: list[float]) -> None:
+        # картинка рисуется в единичный квадрат, растянутый текущей матрицей
+        area = _bbox([_transform(cm, dx, dy) for dx in (0, 1) for dy in (0, 1)])
+        size = _raster(info)
+        drawn_w, drawn_h = (area[2] - area[0]) / 72, (area[3] - area[1]) / 72  # в дюймах
+        dense = (
+            size is not None and drawn_w > 0 and drawn_h > 0 and min(size) >= MIN_SCAN_PIXELS
+            and size[0] / drawn_w >= MIN_SCAN_DPI and size[1] / drawn_h >= MIN_SCAN_DPI
+        )
+        # маска, растянутый пиксель или непонятно что — считаем светлым: белый текст на нём скрыт
+        paint("raster" if dense else "light", area)
 
     def before(op: bytes, args: list[Any], cm: list[float], tm: list[float]) -> None:
         nums = [float(a) for a in args if isinstance(a, (int, float))]
@@ -276,12 +324,14 @@ def _pdf_page(page: Any) -> tuple[str, int, int]:
                 state.update(saved.pop())
             elif op == b"Tr" and args:
                 state["tr"] = int(args[0])
-            elif op in (b"cs", b"CS"):
-                if op == b"cs":
-                    state["fill"] = 0.0  # смена пространства цветов сбрасывает заливку в чёрный
-            elif op in (b"g", b"sc", b"scn", b"rg", b"k") and nums:
-                if (lum := _luminance(nums)) is not None:
-                    state["fill"] = lum
+            elif op == b"cs" and args:
+                state["space"] = _colour_space(args[0], resources)
+                state["fill"] = 0.0 if state["space"] else None  # смена пространства сбрасывает цвет в начальный
+            elif op in (b"g", b"rg", b"k"):
+                state["space"] = {b"g": 1, b"rg": 3, b"k": 4}[op]
+                state["fill"] = _luminance(nums) if len(nums) == state["space"] else None
+            elif op in (b"sc", b"scn"):
+                state["fill"] = _luminance(nums) if state["space"] and len(nums) == state["space"] else None
             elif op == b"re" and len(nums) == 4:
                 x, y, w, h = nums
                 path.append([_transform(cm, x + dx, y + dy) for dx in (0, w) for dy in (0, h)])
@@ -290,16 +340,19 @@ def _pdf_page(page: Any) -> tuple[str, int, int]:
             elif op in (b"l", b"c", b"v", b"y") and path and len(nums) >= 2:
                 path[-1].extend(_transform(cm, nums[i], nums[i + 1]) for i in range(0, len(nums) - 1, 2))
             elif op in _FILL or op in (b"n", b"S", b"s"):
-                if op in _FILL and state["fill"] <= 0.6:
-                    for points in path:
-                        remember(dark, _bbox(points))
+                if op in _FILL:
+                    fill = state["fill"]
+                    for points in path:  # неизвестный цвет — светлый: белый текст на нём останется скрытым
+                        paint("dark" if fill is not None and fill <= 0.6 else "light", _bbox(points))
                 path.clear()
-            elif op == b"INLINE IMAGE" or (
-                op == b"Do" and args and str(xobjects.get(args[0], {}).get("/Subtype", "")) == "/Image"
-            ):
-                # картинка рисуется в единичный квадрат, растянутый текущей матрицей
-                remember(images, _bbox([_transform(cm, dx, dy) for dx in (0, 1) for dy in (0, 1)]))
-        except (TypeError, ValueError, AttributeError, KeyError):
+            elif op == b"Do" and args:
+                info = xobjects.get(args[0], {})
+                info = info.get_object() if hasattr(info, "get_object") else info
+                if str(info.get("/Subtype", "")) == "/Image":
+                    image(info, cm)
+            elif op == b"INLINE IMAGE" and args:
+                image(args[0].get("settings", {}), cm)
+        except (TypeError, ValueError, AttributeError, KeyError, IndexError):
             pass
 
     def after(op: bytes, args: list[Any], cm: list[float], tm: list[float]) -> None:
@@ -309,7 +362,8 @@ def _pdf_page(page: Any) -> tuple[str, int, int]:
             if state["tr"] in (3, 7):
                 pending.append("ocr")
             else:
-                pending.append("white" if state["fill"] >= 0.97 else "ink")
+                fill = state["fill"]
+                pending.append("white" if fill is not None and fill >= 0.97 else "ink")
 
     def on_text(text: str, cm: list[float], tm: list[float], font_dict: Any, font_size: float) -> None:
         nonlocal hidden
@@ -318,7 +372,7 @@ def _pdf_page(page: Any) -> tuple[str, int, int]:
         if not text:
             return
         if not text.strip():
-            chunks.append((text, "ink", 0, 0))
+            chunks.append((text, "ink", 0, 0, 0))
             return
         x, y = _transform(cm, tm[4], tm[5])
         size = abs(font_size) * math.hypot(tm[0], tm[1]) * math.hypot(cm[0], cm[1])
@@ -327,22 +381,44 @@ def _pdf_page(page: Any) -> tuple[str, int, int]:
             return
         # кусок может склеить показ в разных режимах — берём самый строгий
         kind = "ocr" if "ocr" in kinds else "white" if "white" in kinds else "ink"
-        chunks.append((text, kind, x, y))
+        chunks.append((text, kind, x, y, len(shapes) + len(chunks)))
 
     try:
         page.extract_text(visitor_operand_before=before, visitor_operand_after=after, visitor_text=on_text)
     except Exception as e:  # noqa: BLE001 — pypdf на кривых PDF падает чем угодно; страницу пропускаем
-        chunks.append((f"\n[страница не разобрана: {type(e).__name__}]\n", "ink", 0, 0))
+        chunks.append((f"\n[страница не разобрана: {type(e).__name__}]\n", "ink", 0, 0, 0))
 
+    scans = [area for _, kind, area in shapes if kind == "raster"]
     covered = sum(max(0.0, min(x1, width) - max(x0, 0)) * max(0.0, min(y1, height) - max(y0, 0))
-                  for x0, y0, x1, y1 in images)
-    scan = width > 0 and height > 0 and covered >= 0.5 * width * height
+                  for x0, y0, x1, y1 in scans)
+    scan_page = width > 0 and height > 0 and covered >= 0.5 * width * height
+
+    def affordable(cost: int) -> bool:
+        if budget[0] < cost:
+            return False
+        budget[0] -= cost
+        return True
+
+    def under(x: float, y: float, order: int) -> str | None:
+        """Что нарисовано под точкой последним перед текстом: "" — ничего; None — бюджет кончился."""
+        if not affordable(len(shapes)):
+            return None
+        for number, kind, area in reversed(shapes):
+            if number < order and _inside(x, y, [area], margin=0):
+                return kind
+        return ""
+
     out: list[str] = []
     ocr = 0
-    for text, kind, x, y in chunks:
-        if kind == "ocr" and scan and _inside(x, y, images):
+    for text, kind, x, y, order in chunks:
+        # слой OCR лежит на растре: либо растр под ним, либо (вариант «текст под картинкой») растр
+        # нарисован позже и закрывает его; белый лист между растром и текстом — уже не скан
+        if (
+            kind == "ocr" and scan_page and affordable(len(scans)) and _inside(x, y, scans)
+            and under(x, y, order) in ("raster", "")
+        ):
             ocr += len(text.strip())
-        elif kind == "ocr" or (kind == "white" and not _inside(x, y, dark + images)):
+        elif kind == "ocr" or (kind == "white" and under(x, y, order) not in ("dark", "raster")):
             hidden += len(text.strip())
             continue
         out.append(text)

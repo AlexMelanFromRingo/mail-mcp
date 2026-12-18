@@ -49,8 +49,8 @@ MAX_FOLDERS = 500
 # $search нельзя совмещать с $filter и $orderby: непрочитанные и порядок по времени получения
 # досчитываем сами на этом окне (Graph отдаёт до 1000 результатов, отсортированных по времени отправки)
 SEARCH_WINDOW = 250
-# Graph не принимает запросы больше ~4 МБ. MIME уходит в base64, а вложения в нём уже в base64:
-# 1 МБ файла — это ~1,8 МБ запроса, то есть влезает примерно 2 МБ вложений
+# Предел запроса с MIME Microsoft не документирует; по отчётам 3–4 МБ (сверх — HTTP 413). MIME уходит в base64,
+# а вложения в нём уже в base64: 1 МБ файла — это ~1,8 МБ запроса, то есть влезает примерно 2 МБ вложений
 MAX_MIME_BASE64 = 4 * 1024 * 1024
 _EARLIEST = "1900-01-01T00:00:00Z"
 
@@ -134,11 +134,12 @@ def _summary(item: dict[str, Any]) -> dict[str, Any]:
 
 
 def _size_kb(item: dict[str, Any]) -> float | None:
-    """Graph возвращает id свойства по-своему ("Integer 0xe08"), поэтому сравниваем номер, а не строку."""
+    """Graph пишет id свойства по-своему: "Integer 0xe08", а бывает и "Long 0xe08" (64-битный
+    PidTagMessageSizeExtended с тем же номером), поэтому сравниваем номер, а не строку."""
     for prop in item.get("singleValueExtendedProperties") or []:
         kind, _, tag = str(prop.get("id", "")).partition(" ")
         try:
-            if kind.lower() == "integer" and int(tag, 16) == 0x0E08:
+            if kind.lower() in ("integer", "long") and int(tag, 16) == 0x0E08:
                 return round(int(prop["value"]) / 1024, 1)
         except (KeyError, TypeError, ValueError):
             return None

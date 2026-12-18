@@ -164,8 +164,9 @@ api = "graph"       # Microsoft Graph
   marks the mailbox as needing a login until you do.
 
 On these accounts message ids are strings and survive moves. Gmail labels appear as folders, and archiving
-removes the Inbox label. Graph takes a message of up to about 4 MB in one request, so send large
-attachments from an IMAP/SMTP account.
+removes the Inbox label. Graph takes a whole message in one request, and Microsoft does not document how
+large it may be: reports put it at 3–4 MB, which is about 2 MB of attachments. Send larger files from an
+IMAP/SMTP account.
 </details>
 
 <details>
@@ -281,7 +282,8 @@ protects you are the limits on what Claude can do with your mail:
   - a display name is shown after the address, not instead of it, so `"prof@uni.edu" <evil@x.com>`
     cannot pass for your professor;
   - nothing is cut off: blank lines, long runs of spaces and invisible characters show up as markers,
-    and a text too long to show in full is not offered for sending at all, only as a draft;
+    and a message whose dialog would not fit (Claude shows up to 4,000 characters of it) is not offered
+    for sending at all, only as a draft;
   - for a reply, the dialog names the message being quoted and warns when the quote would go to people
     who were not in that conversation.
 

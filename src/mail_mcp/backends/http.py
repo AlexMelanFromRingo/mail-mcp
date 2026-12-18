@@ -89,6 +89,11 @@ class ApiSession:
             return AuthError(
                 f"{where}: не хватает прав ({detail}). Войди заново, чтобы выдать нужные: mail-mcp login {self.account.name}"
             )
+        if response.status_code == 413:
+            return MailError(
+                f"{where}: запрос слишком большой ({detail}). Убери часть вложений или уменьши их "
+                "либо раздели письмо на несколько."
+            )
         if response.status_code == 429:
             return MailError(f"{where}: слишком много запросов, попробуй через минуту ({detail})")
         return MailError(f"{where} ответил {response.status_code}: {detail}")

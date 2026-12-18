@@ -269,7 +269,26 @@ async def test_confirmation_shows_the_whole_text_and_real_addresses(config, monk
     assert "Кому: evil@uni.test (имя: «prof@uni.test»)" in question  # настоящий адрес — первым
     assert "SECRET-TAIL" in question and "⟨U+200B⟩" in question  # ничего не обрезано и не спрятано
     assert "[… 39 пустых строк …]" in question
-    assert f"{len(body)} знаков" in question
+    assert f"{len(body)} знаков" in question and len(question) <= server.PREVIEW_MAX_CHARS
+
+
+@pytest.mark.parametrize(
+    ("text", "shown"),
+    [
+        ("\u3164" * 5, "⟨U+3164⟩"),  # хангыльский заполнитель: буква, а рисуется пустотой
+        ("\u2800" * 5, "⟨U+2800⟩"),  # пустая клетка Брайля
+        ("\uffa0\u115f", "⟨U+FFA0⟩⟨U+115F⟩"),
+        ("a" + "\u0301" * 8, "a\u0301\u0301\u0301⟨U+0301⟩"),  # zalgo: три диакритики оставляем, дальше — коды
+        ("\u0301x", "⟨U+0301⟩x"),  # диакритика без буквы
+        ("e\u20dd", "e⟨U+20DD⟩"),  # обводящий знак рисует круг поверх соседних строк
+    ],
+)
+def test_preview_escapes_characters_that_render_blank(text, shown):
+    assert shown in server._visible(f"Привет\n{text}\nхвост")
+
+
+def test_preview_keeps_ordinary_accents():
+    assert server._visible("Ки\u0306ев, café, Ð̃") == "Ки\u0306ев, café, Ð̃"
 
 
 def _original(monkeypatch) -> None:
@@ -302,12 +321,21 @@ async def test_confirmation_names_the_quoted_message_and_warns_about_outsiders(c
         assert "⚠" not in seen[0]
 
 
-async def test_text_too_long_to_show_is_not_offered_for_sending(config, monkeypatch):
+@pytest.mark.parametrize(
+    "body",
+    [
+        "a" * server.PREVIEW_MAX_CHARS,  # длиннее, чем клиент Claude покажет
+        "\u200b" * 600,  # сам текст короткий, но с метками невидимых символов окно переполнится
+        "строка\n" * server.PREVIEW_MAX_LINES,  # окно уедет за экран терминала
+    ],
+    ids=["chars", "markers", "lines"],
+)
+async def test_text_too_long_to_show_is_not_offered_for_sending(config, monkeypatch, body):
     sent = _capture_send(monkeypatch)
     callback, seen = _elicitation("accept")
     async with await _client_with(callback, "auto") as c:
         is_error, text = await call(
-            c, "send_email", account="uni", to="prof@uni.test", subject="s", body="a" * (server.PREVIEW_LIMIT + 1)
+            c, "send_email", account="uni", to="prof@uni.test", subject="s", body=body
         )
     assert is_error and "save_draft" in text and "НЕ отправлено" in text
     assert seen == [] and sent == []  # даже не спрашиваем: частичный показ хуже отказа

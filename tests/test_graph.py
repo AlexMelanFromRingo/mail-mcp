@@ -807,6 +807,27 @@ def test_429_gives_up_after_retries(box, fake, ids, sleeps):
     assert sleeps == [0.5, 0.5] and len(fake.calls) == 3
 
 
+def test_413_explains_the_size_limit(box, fake, ids):
+    fake.fail_next(413)
+    with pytest.raises(MailError, match="запрос слишком большой"):
+        box.search("inbox", Query(), 5)
+
+
+@pytest.mark.parametrize(
+    ("prop", "size_kb"),
+    [
+        ({"id": "Integer 0xe08", "value": "2048"}, 2.0),
+        ({"id": "Long 0xe08", "value": "3072"}, 3.0),  # 64-битный вариант с тем же номером
+        ({"id": "Integer 0x0E08", "value": "1024"}, 1.0),
+        ({"id": "String 0xe08", "value": "1024"}, None),  # не тот тип
+        ({"id": "Integer 0xe07", "value": "1024"}, None),  # не то свойство
+        ({"id": "Integer 0xe08", "value": "много"}, None),
+    ],
+)
+def test_size_from_extended_property(prop, size_kb):
+    assert graph._size_kb({"singleValueExtendedProperties": [prop]}) == size_kb
+
+
 # --- сквозной сценарий через MCP-сервер -----------------------------------------------------------
 
 

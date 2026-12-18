@@ -553,20 +553,47 @@ class Outgoing:
 
 # Всё, что пишет Claude (текст, тема, имена адресатов), показывается в окне подтверждения целиком.
 # Обрезать нельзя: письмо-ловушка попросит дописать чужие письма после безобидного начала, и человек
-# увидит только «[…]». Что не помещается — не отправляется с подтверждением, только черновиком.
-PREVIEW_LIMIT = 3000
+# увидит только «[…]». Клиенты Claude показывают до 4000 знаков вопроса, остальное могут отрезать сами;
+# в терминале длинное окно уезжает за экран. Что не помещается — не отправляется, только черновиком.
+PREVIEW_MAX_CHARS = 4000
+PREVIEW_MAX_LINES = 100
+
+# Буквы и символы, которые рисуются пустым местом, но пробелами не считаются: строка из них не пустая
+# для str.strip(), а на экране — пустая. Плюс невидимые разделители, которые Unicode относит к буквам.
+_BLANK_GLYPHS = frozenset({0x115F, 0x1160, 0x17B4, 0x17B5, 0x2800, 0x3164, 0xFFA0, 0x034F})
+_INVISIBLE = frozenset({"Cc", "Cf", "Cs", "Co", "Cn", "Zl", "Zp", "Me"})
+MAX_COMBINING = 3  # больше диакритик подряд — «zalgo», который наползает на соседние строки
+
+
+def _marker(c: str) -> str:
+    return f"⟨U+{ord(c):04X}⟩"
+
+
+def _escape(line: str) -> str:
+    out: list[str] = []
+    marks = 0
+    for c in line:
+        category = unicodedata.category(c)
+        if c != "\t" and (category in _INVISIBLE or ord(c) in _BLANK_GLYPHS):
+            out.append(_marker(c))
+            marks = 0
+        elif category == "Mn":
+            marks += 1
+            # диакритика без буквы под ней или стопкой — показываем кодом
+            base = out and not out[-1].isspace() and not out[-1].startswith("⟨")
+            out.append(c if base and marks <= MAX_COMBINING else _marker(c))
+        else:
+            marks = 0
+            out.append(c)
+    return "".join(out)
 
 
 def _visible(text: str) -> str:
-    """Текст для окна подтверждения: за пустыми строками, пробелами и управляющими символами ничего не спрятать."""
+    """Текст для окна подтверждения: за пустыми строками, пробелами и невидимыми символами ничего не спрятать."""
     shown: list[str] = []
     blank = 0
     for raw_line in text.replace("\r\n", "\n").split("\n"):
-        line = "".join(
-            f"⟨U+{ord(c):04X}⟩" if c != "\t" and unicodedata.category(c) in ("Cc", "Cf", "Zl", "Zp", "Co", "Cn") else c
-            for c in raw_line
-        )
-        line = re.sub(r"[^\S\n]{20,}", lambda m: f" [… {len(m.group())} пробелов …] ", line)
+        line = re.sub(r"[^\S\n]{20,}", lambda m: f" [… {len(m.group())} пробелов …] ", _escape(raw_line))
         if not line.strip():
             blank += 1
             continue
@@ -600,12 +627,6 @@ def _outside_the_thread(msg: EmailMessage, original: EmailMessage) -> list[str]:
         for a in msg[h].addresses
         if a.addr_spec.casefold() not in thread
     ]
-
-
-def _written_by_model(outgoing: Outgoing) -> int:
-    msg = outgoing.message
-    names = sum(len(a.display_name) for h in ("To", "Cc", "Bcc") if msg[h] for a in msg[h].addresses)
-    return len(outgoing.written) + len(str(msg["Subject"])) + names
 
 
 def _preview(outgoing: Outgoing) -> str:
@@ -685,13 +706,15 @@ def ask_to_send(
                 "пользователя (MCP elicitation). Письмо не отправлено; можно сохранить его через save_draft."
             )
         return "unsupported"
-    if (size := _written_by_model(outgoing)) > PREVIEW_LIMIT:
+    question = _preview(outgoing)
+    lines = question.count("\n") + 1
+    if len(question) > PREVIEW_MAX_CHARS or lines > PREVIEW_MAX_LINES:
         raise MailError(
-            f"Текст, тема и имена адресатов — {size} знаков, больше {PREVIEW_LIMIT}: в окне подтверждения их не "
-            "показать целиком, а частичный показ небезопасен. Письмо НЕ отправлено. Сохрани его через save_draft — "
-            "пользователь прочитает и отправит сам из почтового клиента."
+            f"Письмо не помещается в окно подтверждения: {len(question)} знаков и {lines} строк при пределе "
+            f"{PREVIEW_MAX_CHARS} и {PREVIEW_MAX_LINES}. Показать его частично небезопасно, поэтому оно НЕ отправлено. "
+            "Сократи текст или сохрани письмо через save_draft — пользователь прочитает и отправит его сам."
         )
-    return Elicit(_preview(outgoing), SendConfirmation)
+    return Elicit(question, SendConfirmation)
 
 
 @mcp.tool(annotations=SEND)
