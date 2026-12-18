@@ -191,7 +191,8 @@ def _pdf(content: str) -> bytes:
         b"<< /Type /Catalog /Pages 2 0 R >>",
         b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
         b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents 4 0 R "
-        b"/Resources << /Font << /F1 5 0 R >> /XObject << /Im1 6 0 R /Im2 7 0 R /Im3 8 0 R >> >> >>",
+        b"/Resources << /Font << /F1 5 0 R >> /XObject << /Im1 6 0 R /Im2 7 0 R /Im3 8 0 R >> "
+        b"/ExtGState << /GS1 << /ca 0.3 >> /GS2 << /BM /Multiply >> >> >> >>",
         b"<< /Length %d >>\nstream\n" % len(stream) + stream + b"\nendstream",
         b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>",
         (
@@ -302,6 +303,54 @@ def test_pdf_hidden_text_glued_to_visible_in_one_line_is_not_shown():
     content = "BT /F1 12 Tf 72 700 Td (AAA) Tj 3 Tr (HIDDEN) Tj 0 Tr (CCC) Tj ET BT /F1 12 Tf 72 600 Td (Next) Tj ET"
     result = attachments.extract_text(_part(_pdf(content), "x.pdf", "application/pdf"))
     assert "HIDDEN" not in result.text and "Next" in result.text
+
+
+LINE = "BT /F1 12 Tf 72 500 Td (Visible) Tj ET"
+TEXT = "BT /F1 12 Tf 72 700 Td (HIDDENTEXT) Tj ET"
+
+
+@pytest.mark.parametrize(
+    "content",
+    [
+        f"{TEXT} q 1 g 60 690 300 30 re f Q",  # белый прямоугольник поверх текста
+        f"{TEXT} q 100 0 0 50 60 690 cm /Im2 Do Q",  # картинка поверх
+        f"{TEXT} q 100 0 0 50 60 690 cm /Im1 Do Q",  # растянутый пиксель тоже непрозрачен
+        # фигура внутри BT…ET: pypdf отдаст текст только на ET, уже после неё — порядок по операторам
+        "BT /F1 12 Tf 1 g 72 700 Td (HIDDENTEXT) Tj 0 g 60 690 300 30 re f ET",
+        "BT /F1 12 Tf 72 700 Td (HIDDENTEXT) Tj 1 g 60 690 300 30 re f ET",
+        # слой OCR «под картинкой», но поверх картинки ещё и белый прямоугольник
+        f"{OCR.replace('Prikaz o perevode', 'HIDDENTEXT')} {SCAN} q 1 g 60 690 300 30 re f Q",
+    ],
+)
+def test_pdf_text_covered_by_later_painting_is_hidden(content):
+    # q…Q: цвет, выставленный внутри BT, не должен перекрасить контрольную строку
+    result = attachments.extract_text(_part(_pdf(f"q {content} Q {LINE}"), "x.pdf", "application/pdf"))
+    assert "Visible" in result.text and "HIDDENTEXT" not in result.text
+    assert result.hidden_chars >= len("HIDDENTEXT")
+
+
+@pytest.mark.parametrize(
+    "overlay",
+    [
+        "q /GS1 gs 1 1 0 rg 60 690 300 30 re f Q",  # полупрозрачный маркер
+        "q /GS2 gs 1 1 0 rg 60 690 300 30 re f Q",  # маркер в режиме Multiply
+        "q 100 0 0 50 60 690 cm /Im3 Do Q",  # картинка с маской прозрачности
+        "q 1 g 60 600 300 30 re f Q",  # прямоугольник рядом, а не поверх
+        "q 0 g 60 690 300 30 re S Q",  # только рамка, без заливки
+    ],
+)
+def test_pdf_text_under_translucent_or_nearby_painting_stays(overlay):
+    content = f"BT /F1 12 Tf 72 700 Td (Marked) Tj ET {overlay}"
+    result = attachments.extract_text(_part(_pdf(content), "x.pdf", "application/pdf"))
+    assert "Marked" in result.text and result.hidden_chars == 0
+
+
+@pytest.mark.parametrize("limit", ["MAX_PDF_SHAPES", "MAX_PDF_CHECKS"])
+def test_pdf_too_complex_to_check_hides_text_and_says_so(monkeypatch, limit):
+    monkeypatch.setattr(attachments, limit, 2)
+    fills = " ".join(f"q 1 g {i * 10} 0 5 5 re f Q" for i in range(4))
+    result = attachments.extract_text(_part(_pdf(f"{fills} {TEXT}"), "x.pdf", "application/pdf"))
+    assert "HIDDENTEXT" not in result.text and "слишком много графики" in result.note
 
 
 def test_pdf_without_text_layer_says_so():

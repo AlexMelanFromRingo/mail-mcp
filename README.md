@@ -292,7 +292,7 @@ protects you are the limits on what Claude can do with your mail:
   `"always"` refuses to send through a client that cannot ask; `"never"` turns the dialog off.
 - **Attachments are read like mail.** Text taken from documents sits between the same untrusted markers,
   and hidden text is removed: white, 1-pt and hidden runs in Word, hidden sheets, rows and columns in Excel,
-  hidden slides and shapes in PowerPoint, invisible and off-page text in PDF. A scanned PDF is read
+  hidden slides and shapes in PowerPoint, invisible, covered and off-page text in PDF. A scanned PDF is read
   through its OCR layer, the invisible text a scanner puts over the page image. Office files with a DTD
   are refused (XML bombs). Pictures go to Claude as they are.
 - **Only your files leave, and only from allowed folders.** Outgoing attachments must sit in

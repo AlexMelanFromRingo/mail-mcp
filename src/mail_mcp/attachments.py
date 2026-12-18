@@ -3,7 +3,8 @@
 Текст вложений — такой же недоверенный ввод, как тело письма, и в документах его тоже прячут:
 в DOCX — скрытые прогоны (w:vanish), белый или микроскопический шрифт; в XLSX — скрытые листы,
 строки и столбцы; в PPTX — скрытые фигуры и слайды; в PDF — невидимый режим отрисовки (Tr 3) не
-поверх скана, белый текст не на тёмном фоне, крошечный шрифт и текст за пределами страницы. Всё это
+поверх скана, белый текст не на тёмном фоне, текст, закрытый нарисованным позже, крошечный шрифт
+и текст за пределами страницы. Всё это
 вырезается и учитывается в hidden_chars. Фильтр — лучшее усилие, а не граница безопасности: текст на
 картинке он не видит вовсе. Границу держат ограничения на действия (подтверждение отправки,
 allowed_recipients, read_only).
@@ -40,7 +41,7 @@ MAX_OOXML_PARTS = 300  # слайдов или листов
 MAX_SEND_BYTES = 25 * 1024 * 1024  # общий лимит Gmail; у Microsoft 365 он близкий
 MAX_PDF_PAGES = 200
 MAX_PDF_SHAPES = 5000  # заливок и картинок на страницу: дальше белый текст и OCR считаются скрытыми
-MAX_PDF_CHECKS = 2_000_000  # сравнений «текст над фигурой» на документ; дальше — скрытым, а не долго
+MAX_PDF_CHECKS = 10_000_000  # сравнений «текст и фигура» на документ; дальше текст скрыт, а не долго
 
 IMAGE_TYPES = {"image/png", "image/jpeg", "image/gif", "image/webp"}
 DANGEROUS_SUFFIXES = {
@@ -192,21 +193,27 @@ def _pdf(data: bytes) -> Extracted:
 
     out: list[str] = []
     hidden = 0
-    ocr = 0
+    ocr = unchecked = 0
     budget = [MAX_PDF_CHECKS]
     for page in reader.pages[:MAX_PDF_PAGES]:
-        text, page_hidden, page_ocr = _pdf_page(page, budget)
+        text, page_hidden, page_ocr, page_unchecked = _pdf_page(page, budget)
         out.append(text + "\n\n")
         hidden += page_hidden
         ocr += page_ocr
+        unchecked += page_unchecked
     notes = [f"показаны первые {MAX_PDF_PAGES} страниц из {len(reader.pages)}"] if len(reader.pages) > MAX_PDF_PAGES else []
     if ocr:
         notes.append(
             f"{ocr} знаков взято из слоя распознавания (OCR) поверх скана: в нём бывают ошибки, "
             "а совпадение с картинкой не проверяется"
         )
+    if unchecked:
+        notes.append(
+            f"на {unchecked} стр. слишком много графики, чтобы проверить, не спрятан ли текст, — их текст "
+            "скрыт; сохрани файл и открой его сам"
+        )
     text = re.sub(r"\n{3,}", "\n\n", "".join(out)).strip()
-    if not text:
+    if not text and not unchecked:
         notes.append("текстового слоя нет (скан без распознавания?) — сохрани файл и открой его сам")
     return Extracted(text, "pdf", hidden, "; ".join(notes) or None)
 
@@ -275,14 +282,38 @@ def _raster(info: Any) -> tuple[int, int] | None:
     return (width, height) if width > 0 and height > 0 else None
 
 
-def _pdf_page(page: Any, budget: list[int]) -> tuple[str, int, int]:
-    """Текст страницы без невидимого. Возвращает текст, число скрытых знаков и знаков из слоя OCR.
+def _opacity(name: Any, resources: Any, state: dict[str, Any]) -> None:
+    """Применить ExtGState: прозрачная (ca < 1), смешиваемая (BM) или с мягкой маской заливка ничего не закрывает."""
+    try:
+        gs = resources["/ExtGState"][name]
+        gs = gs.get_object() if hasattr(gs, "get_object") else gs
+        if "/ca" in gs:
+            state["alpha"] = float(gs["/ca"])
+        if "/BM" in gs:
+            blend = gs["/BM"]
+            blend = blend[0] if isinstance(blend, list) and blend else blend
+            state["blend"] = str(blend) in ("/Normal", "/Compatible")
+        if "/SMask" in gs:
+            state["smask"] = str(gs["/SMask"]) != "/None"
+    except (KeyError, IndexError, TypeError, ValueError, AttributeError):
+        pass
 
-    Растр здесь — непрозрачная картинка от 200×200 точек и 50 dpi. Невидимым считается: текст меньше
-    2 pt; за краем страницы; белый, если под ним (по порядку рисования) не тёмная заливка и не растр —
-    так видны шапки таблиц и обложки; режим отрисовки 3/7, кроме лежащего на растре, когда растры
-    закрывают хотя бы половину страницы (слой распознавания скана). Это лучшее усилие: белую картинку-подложку сканом не отличить,
-    и текст поверх неё пройдёт с пометкой об OCR.
+
+def _pdf_page(page: Any, budget: list[int]) -> tuple[str, int, int, bool]:
+    """Текст страницы без невидимого: текст, скрытых знаков, знаков из слоя OCR, «проверить не удалось».
+
+    Растр здесь — непрозрачная картинка от 200×200 точек и 50 dpi. Невидимым считается текст:
+    - меньше 2 pt или за краем страницы;
+    - закрытый тем, что нарисовано позже: непрозрачной заливкой или картинкой (белый прямоугольник
+      поверх текста — частый способ его спрятать);
+    - белый, если последним под ним нарисованы не тёмная заливка и не растр (а так видны шапки таблиц
+      и обложки);
+    - в режиме отрисовки 3/7, кроме слоя распознавания скана: растры закрывают хотя бы половину
+      страницы, а текст лежит на растре (или под ним) и ничем другим не закрыт.
+
+    Порядок рисования считается по операторам, а не по тому, когда pypdf отдаёт склеенный текст.
+    Это лучшее усилие: белую картинку-подложку от скана не отличить, и текст на ней пройдёт как OCR.
+    Если фигур слишком много или кончился бюджет проверок, текст страницы считается скрытым.
     """
     box = page.mediabox
     width, height = float(box.width), float(box.height)
@@ -291,17 +322,29 @@ def _pdf_page(page: Any, budget: list[int]) -> tuple[str, int, int]:
         xobjects = resources.get("/XObject", {})
     except (KeyError, TypeError, AttributeError):
         resources, xobjects = {}, {}
-    state: dict[str, Any] = {"tr": 0, "fill": 0.0, "space": 1}
+    state: dict[str, Any] = {"tr": 0, "fill": 0.0, "space": 1, "alpha": 1.0, "blend": True, "smask": False}
     saved: list[dict[str, Any]] = []
-    pending: list[str] = []  # вид каждого показанного куска текста, пока pypdf не отдал его в on_text
+    counter = [0]
+    pending: list[tuple[str, int]] = []  # вид и номер каждого показа текста, пока pypdf не отдал его в on_text
     chunks: list[tuple[str, str, float, float, int]] = []  # текст, вид, x, y, номер в порядке рисования
-    shapes: list[tuple[int, str, _Box]] = []  # номер, dark | light | raster, рамка
+    shapes: list[tuple[int, str, _Box, bool]] = []  # номер, dark | light | raster, рамка, непрозрачна ли
     path: list[list[tuple[float, float]]] = []
     hidden = 0
+    unchecked = False
 
-    def paint(kind: str, area: _Box) -> None:
+    def tick() -> int:
+        counter[0] += 1
+        return counter[0]
+
+    def paint(kind: str, area: _Box, opaque: bool) -> None:
+        nonlocal unchecked
+        opaque = opaque and state["alpha"] >= 0.99 and state["blend"] and not state["smask"]
+        if kind == "dark" and not opaque:
+            kind = "light"  # полупрозрачная тёмная плашка белый текст не проявит наверняка
         if len(shapes) < MAX_PDF_SHAPES:
-            shapes.append((len(shapes) + len(chunks), kind, area))
+            shapes.append((tick(), kind, area, opaque))
+        else:
+            unchecked = True  # что-то нарисовано, но не учтено: закрыт ли текст, не знаем
 
     def image(info: Any, cm: list[float]) -> None:
         # картинка рисуется в единичный квадрат, растянутый текущей матрицей
@@ -312,8 +355,8 @@ def _pdf_page(page: Any, budget: list[int]) -> tuple[str, int, int]:
             size is not None and drawn_w > 0 and drawn_h > 0 and min(size) >= MIN_SCAN_PIXELS
             and size[0] / drawn_w >= MIN_SCAN_DPI and size[1] / drawn_h >= MIN_SCAN_DPI
         )
-        # маска, растянутый пиксель или непонятно что — считаем светлым: белый текст на нём скрыт
-        paint("raster" if dense else "light", area)
+        # маска, растянутый пиксель или непонятно что — светлое: белый текст на нём скрыт
+        paint("raster" if dense else "light", area, opaque=size is not None)
 
     def before(op: bytes, args: list[Any], cm: list[float], tm: list[float]) -> None:
         nums = [float(a) for a in args if isinstance(a, (int, float))]
@@ -324,6 +367,8 @@ def _pdf_page(page: Any, budget: list[int]) -> tuple[str, int, int]:
                 state.update(saved.pop())
             elif op == b"Tr" and args:
                 state["tr"] = int(args[0])
+            elif op == b"gs" and args:
+                _opacity(args[0], resources, state)
             elif op == b"cs" and args:
                 state["space"] = _colour_space(args[0], resources)
                 state["fill"] = 0.0 if state["space"] else None  # смена пространства сбрасывает цвет в начальный
@@ -343,7 +388,7 @@ def _pdf_page(page: Any, budget: list[int]) -> tuple[str, int, int]:
                 if op in _FILL:
                     fill = state["fill"]
                     for points in path:  # неизвестный цвет — светлый: белый текст на нём останется скрытым
-                        paint("dark" if fill is not None and fill <= 0.6 else "light", _bbox(points))
+                        paint("dark" if fill is not None and fill <= 0.6 else "light", _bbox(points), opaque=True)
                 path.clear()
             elif op == b"Do" and args:
                 info = xobjects.get(args[0], {})
@@ -356,18 +401,16 @@ def _pdf_page(page: Any, budget: list[int]) -> tuple[str, int, int]:
             pass
 
     def after(op: bytes, args: list[Any], cm: list[float], tm: list[float]) -> None:
-        # pypdf копит текст и отдаёт его позже, когда состояние уже другое; поэтому вид каждого куска
-        # запоминаем сразу после показа и относим к тексту, который придёт в on_text следующим
+        # pypdf копит текст и отдаёт его позже, когда и состояние, и нарисованное уже другие; поэтому вид
+        # и место в порядке рисования запоминаем сразу после показа, а с текстом сводим в on_text
         if op in _TEXT_SHOW:
-            if state["tr"] in (3, 7):
-                pending.append("ocr")
-            else:
-                fill = state["fill"]
-                pending.append("white" if fill is not None and fill >= 0.97 else "ink")
+            fill = state["fill"]
+            kind = "ocr" if state["tr"] in (3, 7) else "white" if fill is not None and fill >= 0.97 else "ink"
+            pending.append((kind, tick()))
 
     def on_text(text: str, cm: list[float], tm: list[float], font_dict: Any, font_size: float) -> None:
         nonlocal hidden
-        kinds = pending[:] or ["ink"]
+        shown = pending[:] or [("ink", tick())]
         pending.clear()
         if not text:
             return
@@ -379,50 +422,61 @@ def _pdf_page(page: Any, budget: list[int]) -> tuple[str, int, int]:
         if 0 < size < 2 or not (-20 <= x <= width + 20 and -20 <= y <= height + 20):
             hidden += len(text.strip())
             return
-        # кусок может склеить показ в разных режимах — берём самый строгий
+        # кусок может склеить показы в разных режимах — берём самый строгий вид и самый ранний номер
+        kinds = {kind for kind, _ in shown}
         kind = "ocr" if "ocr" in kinds else "white" if "white" in kinds else "ink"
-        chunks.append((text, kind, x, y, len(shapes) + len(chunks)))
+        chunks.append((text, kind, x, y, min(number for _, number in shown)))
 
     try:
         page.extract_text(visitor_operand_before=before, visitor_operand_after=after, visitor_text=on_text)
     except Exception as e:  # noqa: BLE001 — pypdf на кривых PDF падает чем угодно; страницу пропускаем
         chunks.append((f"\n[страница не разобрана: {type(e).__name__}]\n", "ink", 0, 0, 0))
 
-    scans = [area for _, kind, area in shapes if kind == "raster"]
+    rasters = [area for _, kind, area, _ in shapes if kind == "raster"]
     covered = sum(max(0.0, min(x1, width) - max(x0, 0)) * max(0.0, min(y1, height) - max(y0, 0))
-                  for x0, y0, x1, y1 in scans)
+                  for x0, y0, x1, y1 in rasters)
     scan_page = width > 0 and height > 0 and covered >= 0.5 * width * height
 
-    def affordable(cost: int) -> bool:
-        if budget[0] < cost:
-            return False
-        budget[0] -= cost
-        return True
-
-    def under(x: float, y: float, order: int) -> str | None:
-        """Что нарисовано под точкой последним перед текстом: "" — ничего; None — бюджет кончился."""
-        if not affordable(len(shapes)):
+    def look(x: float, y: float, order: int) -> tuple[str, set[str]] | None:
+        """Что под точкой (последнее перед текстом) и что её закрывает (непрозрачное после); None — бюджет."""
+        if budget[0] < len(shapes):
             return None
-        for number, kind, area in reversed(shapes):
-            if number < order and _inside(x, y, [area], margin=0):
-                return kind
-        return ""
+        covers: set[str] = set()
+        for checked, (number, kind, area, opaque) in enumerate(reversed(shapes), 1):
+            if area[0] <= x <= area[2] and area[1] <= y <= area[3]:
+                if number < order:
+                    budget[0] -= checked
+                    return kind, covers
+                if opaque:
+                    covers.add(kind)
+        budget[0] -= len(shapes)
+        return "", covers
 
     out: list[str] = []
     ocr = 0
     for text, kind, x, y, order in chunks:
-        # слой OCR лежит на растре: либо растр под ним, либо (вариант «текст под картинкой») растр
-        # нарисован позже и закрывает его; белый лист между растром и текстом — уже не скан
-        if (
-            kind == "ocr" and scan_page and affordable(len(scans)) and _inside(x, y, scans)
-            and under(x, y, order) in ("raster", "")
-        ):
-            ocr += len(text.strip())
-        elif kind == "ocr" or (kind == "white" and under(x, y, order) not in ("dark", "raster")):
+        if order == 0:  # пробелы и пометки о битых страницах
+            out.append(text)
+            continue
+        seen = look(x, y, order) if shapes else ("", set())
+        if seen is None or unchecked:
+            unchecked = True
             hidden += len(text.strip())
             continue
-        out.append(text)
-    return "".join(out), hidden, ocr
+        below, covers = seen
+        if kind == "ocr":
+            # слой OCR лежит на растре: растр под ним или (вариант «текст под картинкой») поверх;
+            # белый лист между растром и текстом — уже не скан
+            on_raster = below == "raster" or "raster" in covers
+            if scan_page and on_raster and below in ("raster", "") and covers <= {"raster"}:
+                ocr += len(text.strip())
+                out.append(text)
+                continue
+        elif not covers and (kind == "ink" or below in ("dark", "raster")):
+            out.append(text)
+            continue
+        hidden += len(text.strip())
+    return "".join(out), hidden, ocr, unchecked
 
 
 # --- Office (OOXML) --------------------------------------------------------------

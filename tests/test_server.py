@@ -281,6 +281,11 @@ async def test_confirmation_shows_the_whole_text_and_real_addresses(config, monk
         ("a" + "\u0301" * 8, "a\u0301\u0301\u0301⟨U+0301⟩"),  # zalgo: три диакритики оставляем, дальше — коды
         ("\u0301x", "⟨U+0301⟩x"),  # диакритика без буквы
         ("e\u20dd", "e⟨U+20DD⟩"),  # обводящий знак рисует круг поверх соседних строк
+        ("a\ufe00\ufe0f", "a⟨U+FE00⟩⟨U+FE0F⟩"),  # селекторы начертания: по байту на символ
+        ("a\U000e0100\U000e01ef", "a⟨U+E0100⟩⟨U+E01EF⟩"),
+        ("\u2764\ufe0f", "\u2764⟨U+FE0F⟩"),  # даже после эмодзи: иначе бит «есть / нет» на каждом
+        ("x\u180b\u180f", "x⟨U+180B⟩⟨U+180F⟩"),  # монгольские селекторы
+        ("\U000e0041\U000e007f", "⟨U+E0041⟩⟨U+E007F⟩"),  # символы-теги
     ],
 )
 def test_preview_escapes_characters_that_render_blank(text, shown):

@@ -558,10 +558,22 @@ class Outgoing:
 PREVIEW_MAX_CHARS = 4000
 PREVIEW_MAX_LINES = 100
 
-# Буквы и символы, которые рисуются пустым местом, но пробелами не считаются: строка из них не пустая
-# для str.strip(), а на экране — пустая. Плюс невидимые разделители, которые Unicode относит к буквам.
-_BLANK_GLYPHS = frozenset({0x115F, 0x1160, 0x17B4, 0x17B5, 0x2800, 0x3164, 0xFFA0, 0x034F})
+# Символы, которые не рисуются вовсе или рисуются пустым местом, хотя пробелами не считаются.
+# Default_Ignorable_Code_Point из DerivedCoreProperties.txt (в unicodedata его нет): среди них
+# селекторы начертания — в них прячут произвольные байты по одному на символ («emoji smuggling»).
+# Плюс пустая клетка Брайля U+2800: она не ignorable, но на экране пустая.
+_IGNORABLE = (
+    (0x00AD, 0x00AD), (0x034F, 0x034F), (0x061C, 0x061C), (0x115F, 0x1160), (0x17B4, 0x17B5),
+    (0x180B, 0x180F), (0x200B, 0x200F), (0x202A, 0x202E), (0x2060, 0x206F), (0x2800, 0x2800),
+    (0x3164, 0x3164), (0xFE00, 0xFE0F), (0xFEFF, 0xFEFF), (0xFFA0, 0xFFA0), (0xFFF0, 0xFFF8),
+    (0x1BCA0, 0x1BCA3), (0x1D173, 0x1D17A), (0xE0000, 0xE0FFF),
+)
 _INVISIBLE = frozenset({"Cc", "Cf", "Cs", "Co", "Cn", "Zl", "Zp", "Me"})
+
+
+def _ignorable(c: str) -> bool:
+    code = ord(c)
+    return any(low <= code <= high for low, high in _IGNORABLE)
 MAX_COMBINING = 3  # больше диакритик подряд — «zalgo», который наползает на соседние строки
 
 
@@ -574,7 +586,7 @@ def _escape(line: str) -> str:
     marks = 0
     for c in line:
         category = unicodedata.category(c)
-        if c != "\t" and (category in _INVISIBLE or ord(c) in _BLANK_GLYPHS):
+        if c != "\t" and (category in _INVISIBLE or _ignorable(c)):
             out.append(_marker(c))
             marks = 0
         elif category == "Mn":
