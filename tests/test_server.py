@@ -256,6 +256,71 @@ async def test_confirmed_message_is_sent(config, monkeypatch, mode):
     assert len(sent) == 1
 
 
+async def test_confirmation_shows_the_whole_text_and_real_addresses(config, monkeypatch):
+    sent = _capture_send(monkeypatch)
+    callback, seen = _elicitation("accept")
+    body = "Добрый день!" + "\n" * 40 + "x" * 2500 + "\u200b" + "SECRET-TAIL"
+    async with await _client_with(callback, "auto") as c:
+        is_error, _ = await call(
+            c, "send_email", account="uni", to='"prof@uni.test" <evil@uni.test>', subject="Курсовая", body=body
+        )
+    assert not is_error and len(sent) == 1
+    question = seen[0]
+    assert "Кому: evil@uni.test (имя: «prof@uni.test»)" in question  # настоящий адрес — первым
+    assert "SECRET-TAIL" in question and "⟨U+200B⟩" in question  # ничего не обрезано и не спрятано
+    assert "[… 39 пустых строк …]" in question
+    assert f"{len(body)} знаков" in question
+
+
+def _original(monkeypatch) -> None:
+    from email.message import EmailMessage
+
+    from mail_mcp import compose
+
+    msg = EmailMessage()
+    msg["From"], msg["To"], msg["Cc"] = "dean@uni.test", "me@cs.uni.test", "secretary@uni.test"
+    msg["Subject"], msg["Date"], msg["Message-ID"] = "Приказ о стипендии", "Mon, 14 Dec 2026 10:00:00 +0200", "<1@uni.test>"
+    msg.set_content("Конфиденциально: список на отчисление.")
+    monkeypatch.setattr(server, "_fetch", lambda *_: ("INBOX", compose.parse_message(msg.as_bytes()), None))
+
+
+@pytest.mark.parametrize(
+    ("to", "outsiders"), [(None, None), ("secretary@uni.test", None), ("leak@uni.test", "leak@uni.test")]
+)
+async def test_confirmation_names_the_quoted_message_and_warns_about_outsiders(config, monkeypatch, to, outsiders):
+    _capture_send(monkeypatch)
+    _original(monkeypatch)
+    callback, seen = _elicitation("decline")
+    arguments = {"account": "uni", "reply_to_uid": 7, "body": "Спасибо!"} | ({"to": to} if to else {})
+    async with await _client_with(callback, "auto") as c:
+        await call(c, "send_email", **arguments)
+    assert "Ответ на письмо от dean@uni.test, «Приказ о стипендии»" in seen[0]
+    assert "цитату этого письма" in seen[0]
+    if outsiders:
+        assert f"не было в исходной переписке: {outsiders}" in seen[0]
+    else:
+        assert "⚠" not in seen[0]
+
+
+async def test_text_too_long_to_show_is_not_offered_for_sending(config, monkeypatch):
+    sent = _capture_send(monkeypatch)
+    callback, seen = _elicitation("accept")
+    async with await _client_with(callback, "auto") as c:
+        is_error, text = await call(
+            c, "send_email", account="uni", to="prof@uni.test", subject="s", body="a" * (server.PREVIEW_LIMIT + 1)
+        )
+    assert is_error and "save_draft" in text and "НЕ отправлено" in text
+    assert seen == [] and sent == []  # даже не спрашиваем: частичный показ хуже отказа
+
+
+async def test_auto_mode_without_elicitation_says_it_was_not_confirmed(client, monkeypatch, caplog):
+    sent = _capture_send(monkeypatch)
+    is_error, data = await call(client, "send_email", account="main", to="a@x.test", subject="s", body="b")
+    assert not is_error and len(sent) == 1
+    assert "confirmed_by_user" not in data and "окно подтверждения" in data["not_confirmed"]
+    assert "without user confirmation" in caplog.text
+
+
 async def test_always_confirm_refuses_clients_without_elicitation(client, monkeypatch):
     sent = _capture_send(monkeypatch)
     is_error, text = await call(client, "send_email", account="uni", to="prof@uni.test", subject="s", body="b")

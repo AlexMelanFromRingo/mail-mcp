@@ -179,14 +179,19 @@ def test_pptx_hidden_slides_and_shapes():
 
 
 def _pdf(content: str) -> bytes:
+    """Одна страница 612×792 с Helvetica /F1 и серой картинкой 1×1 /Im1 (растягивается матрицей cm)."""
     stream = content.encode("latin-1")
     objects = [
         b"<< /Type /Catalog /Pages 2 0 R >>",
         b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
         b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents 4 0 R "
-        b"/Resources << /Font << /F1 5 0 R >> >> >>",
+        b"/Resources << /Font << /F1 5 0 R >> /XObject << /Im1 6 0 R >> >> >>",
         b"<< /Length %d >>\nstream\n" % len(stream) + stream + b"\nendstream",
         b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>",
+        (
+            b"<< /Type /XObject /Subtype /Image /Width 1 /Height 1 /ColorSpace /DeviceGray /BitsPerComponent 8 "
+            b"/Length 1 >>\nstream\n\x80\nendstream"
+        ),
     ]
     out = bytearray(b"%PDF-1.4\n")
     offsets = []
@@ -217,6 +222,59 @@ def test_pdf_hidden_text_is_removed(hidden_block):
     assert "Visible line" in result.text and "After" in result.text  # q/Q вернули видимость
     assert "HIDDENTEXT" not in result.text
     assert result.hidden_chars == len("HIDDENTEXT")
+
+
+SCAN = "q 612 0 0 792 0 0 cm /Im1 Do Q"  # картинка на всю страницу, как у сканера
+OCR = "BT 3 Tr /F1 12 Tf 72 700 Td (Prikaz o perevode) Tj 0 -20 Td (na vtoroj kurs) Tj ET"
+
+
+@pytest.mark.parametrize("content", [SCAN + " " + OCR, OCR + " " + SCAN], ids=["image-first", "text-first"])
+def test_pdf_scan_ocr_layer_is_read(content):
+    result = attachments.extract_text(_part(_pdf(content), "scan.pdf", "application/pdf"))
+    assert "Prikaz o perevode" in result.text and "na vtoroj kurs" in result.text
+    assert result.hidden_chars == 0 and "OCR" in result.note
+
+
+@pytest.mark.parametrize(
+    "image",
+    [
+        "",  # картинки нет вовсе
+        "q 100 0 0 50 60 690 cm /Im1 Do Q",  # логотип ровно под текстом, но страница не скан
+        "q 612 0 0 300 0 0 cm /Im1 Do Q",  # большая картинка, но текст не на ней
+    ],
+)
+def test_pdf_invisible_text_outside_a_scan_stays_hidden(image):
+    content = f"{image} BT /F1 12 Tf 72 500 Td (Visible) Tj ET BT 3 Tr /F1 12 Tf 72 700 Td (HIDDENTEXT) Tj ET"
+    result = attachments.extract_text(_part(_pdf(content), "x.pdf", "application/pdf"))
+    assert "Visible" in result.text and "HIDDENTEXT" not in result.text
+    assert result.hidden_chars == len("HIDDENTEXT") and result.note is None
+
+
+@pytest.mark.parametrize(
+    "background",
+    [
+        "0.1 0.2 0.5 rg 60 690 300 30 re f",  # тёмно-синяя шапка таблицы
+        "0 0 0 1 k 60 690 m 360 690 l 360 720 l 60 720 l h f",  # чёрная плашка контуром, CMYK
+        "q 300 0 0 60 60 680 cm /Im1 Do Q",  # фото обложки
+    ],
+)
+def test_pdf_white_text_on_dark_background_is_visible(background):
+    content = f"q {background} Q 1 1 1 rg BT /F1 12 Tf 72 700 Td (Spisok grupp) Tj ET"
+    result = attachments.extract_text(_part(_pdf(content), "x.pdf", "application/pdf"))
+    assert "Spisok grupp" in result.text and result.hidden_chars == 0
+
+
+def test_pdf_white_text_beside_a_dark_box_stays_hidden():
+    content = "q 0 g 60 690 100 30 re f Q q 1 g BT /F1 12 Tf 72 400 Td (HIDDENTEXT) Tj ET Q"
+    result = attachments.extract_text(_part(_pdf(content), "x.pdf", "application/pdf"))
+    assert "HIDDENTEXT" not in result.text and result.hidden_chars == len("HIDDENTEXT")
+
+
+def test_pdf_hidden_text_glued_to_visible_in_one_line_is_not_shown():
+    # pypdf отдаёт «AAA», «HIDDEN» и «CCC» одним куском — уже после того, как режим вернулся в 0
+    content = "BT /F1 12 Tf 72 700 Td (AAA) Tj 3 Tr (HIDDEN) Tj 0 Tr (CCC) Tj ET BT /F1 12 Tf 72 600 Td (Next) Tj ET"
+    result = attachments.extract_text(_part(_pdf(content), "x.pdf", "application/pdf"))
+    assert "HIDDEN" not in result.text and "Next" in result.text
 
 
 def test_pdf_without_text_layer_says_so():

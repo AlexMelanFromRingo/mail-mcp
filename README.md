@@ -216,9 +216,11 @@ max_per_folder = 2000
   `claude mcp add … -e VOYAGE_API_KEY=…`. **The subject, sender and first 2000 characters of every
   indexed message are sent to Voyage AI.**
 
-The index stores the mailbox, folder, uid, date, sender, subject and vector of each message, not its text,
-in `~/.config/mail-mcp/index/semantic.db` (mode `0600`). Changing the model rebuilds it:
-`mail-mcp index --rebuild`.
+The index is `~/.config/mail-mcp/index/semantic.db`, created with mode `0600`. For each message it keeps
+the mailbox, folder, uid, date, sender, subject and vector. There is no message text in it, yet the text
+can be partly recovered from the vectors (embedding inversion), so treat the file like the mail itself:
+don't sync it or back it up anywhere you would not keep your mailbox. Deleting it removes everything.
+After changing the model, rebuild it: `mail-mcp index --rebuild`.
 
 ## How it works
 
@@ -250,12 +252,15 @@ sequenceDiagram
 ## Security model
 
 Mail is written by strangers, and an agent that reads it can be talked into things by a message
-(indirect prompt injection). mail-mcp cannot rule that out, but it narrows the attack down:
+(indirect prompt injection). mail-mcp cannot rule that out. It filters what it can, but what actually
+protects you are the limits on what Claude can do with your mail:
 
 - **Claude reads what you would see.** It gets the HTML version of a message, the one your mail client
   shows, rather than a plain-text part nobody looks at. Text you would not see is removed: `display:none`,
   zero-size or transparent text, white on white, clipped blocks, zero-width characters.
   `hidden_text_removed_chars` tells how much was cut; hidden text is a common sign of phishing.
+  The filter is a best effort, not a guarantee: a new trick can get past it, and text in a picture
+  reaches Claude as it is. That is why the limits below are enforced no matter what Claude has read.
 - **Mail is marked as untrusted.** The body sits between markers with a random suffix that a message
   cannot forge, and the server tells Claude never to act on requests found in mail.
 - **Limits are enforced by the server, not the prompt.** Sending always needs an explicit mailbox.
@@ -271,14 +276,23 @@ Mail is written by strangers, and an agent that reads it can be talked into thin
   allowed_recipients = ["@university.edu", "mom@gmail.com"]
   ```
 - **You confirm each message, not Claude.** Before a message leaves, the server itself shows you a dialog
-  with the mailbox, recipients, subject, attachments and the start of the body (MCP elicitation, which
-  Claude Code supports). Declining means nothing is sent. `confirm_send` sets this per mailbox: `"auto"`,
-  the default, asks whenever the client can; `"always"` refuses to send through a client that cannot ask;
-  `"never"` turns the dialog off.
+  (MCP elicitation, which Claude Code supports) with the mailbox, the subject, the attachments, the real
+  address of every recipient and **the whole text Claude wrote**, with its length:
+  - a display name is shown after the address, not instead of it, so `"prof@uni.edu" <evil@x.com>`
+    cannot pass for your professor;
+  - nothing is cut off: blank lines, long runs of spaces and invisible characters show up as markers,
+    and a text too long to show in full is not offered for sending at all, only as a draft;
+  - for a reply, the dialog names the message being quoted and warns when the quote would go to people
+    who were not in that conversation.
+
+  Declining means nothing is sent. `confirm_send` sets this per mailbox: `"auto"`, the default, asks
+  whenever the client can, and when it cannot, the result says the message went out unconfirmed;
+  `"always"` refuses to send through a client that cannot ask; `"never"` turns the dialog off.
 - **Attachments are read like mail.** Text taken from documents sits between the same untrusted markers,
   and hidden text is removed: white, 1-pt and hidden runs in Word, hidden sheets, rows and columns in Excel,
-  hidden slides and shapes in PowerPoint, invisible and off-page text in PDF. Office files with a DTD
-  are refused (XML bombs).
+  hidden slides and shapes in PowerPoint, invisible and off-page text in PDF. A scanned PDF is read
+  through its OCR layer, the invisible text a scanner puts over the page image. Office files with a DTD
+  are refused (XML bombs). Pictures go to Claude as they are.
 - **Only your files leave, and only from allowed folders.** Outgoing attachments must sit in
   `attachment_dirs` (by default `~/Documents`, `~/Downloads`, `~/Desktop` and the download folder).
   Hidden files and folders such as `.ssh` or `.env`, symlinks that lead outside, and mail-mcp's own
@@ -317,7 +331,7 @@ Even with every permission bypassed, `send_email` still shows the server's own c
 |---|---|
 | `~/.config/mail-mcp/accounts.toml` | Mailbox settings, no secrets |
 | `~/.config/mail-mcp/credentials/<account>.json` | App password or OAuth tokens, file mode `0600` |
-| `~/.config/mail-mcp/index/semantic.db` | Semantic search index: subjects, senders, dates and vectors, mode `0600` |
+| `~/.config/mail-mcp/index/semantic.db` | Semantic search index: subjects, senders, dates and vectors that text can partly be recovered from, mode `0600` |
 | `~/.config/mail-mcp/credentials/<account>.json.enc` | The same, encrypted, with `[secrets] backend = "keyring"` |
 
 Delete a mailbox's credentials with `mail-mcp logout <account>`. Revoke Google access at

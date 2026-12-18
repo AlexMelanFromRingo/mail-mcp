@@ -2,9 +2,11 @@
 
 Текст вложений — такой же недоверенный ввод, как тело письма, и в документах его тоже прячут:
 в DOCX — скрытые прогоны (w:vanish), белый или микроскопический шрифт; в XLSX — скрытые листы,
-строки и столбцы; в PPTX — скрытые фигуры и слайды; в PDF — невидимый режим отрисовки (Tr 3),
-белый цвет заливки, крошечный шрифт и текст за пределами страницы. Всё это вырезается
-и учитывается в hidden_chars.
+строки и столбцы; в PPTX — скрытые фигуры и слайды; в PDF — невидимый режим отрисовки (Tr 3) не
+поверх скана, белый текст не на тёмном фоне, крошечный шрифт и текст за пределами страницы. Всё это
+вырезается и учитывается в hidden_chars. Фильтр — лучшее усилие, а не граница безопасности: текст на
+картинке он не видит вовсе. Границу держат ограничения на действия (подтверждение отправки,
+allowed_recipients, read_only).
 """
 
 from __future__ import annotations
@@ -37,6 +39,7 @@ MAX_ZIP_TOTAL = 60 * 1024 * 1024  # всё, что распаковано из �
 MAX_OOXML_PARTS = 300  # слайдов или листов
 MAX_SEND_BYTES = 25 * 1024 * 1024  # общий лимит Gmail; у Microsoft 365 он близкий
 MAX_PDF_PAGES = 200
+MAX_PDF_SHAPES = 5000  # тёмных заливок и картинок на страницу: дальше белый текст и OCR считаются скрытыми
 
 IMAGE_TYPES = {"image/png", "image/jpeg", "image/gif", "image/webp"}
 DANGEROUS_SUFFIXES = {
@@ -188,27 +191,84 @@ def _pdf(data: bytes) -> Extracted:
 
     out: list[str] = []
     hidden = 0
+    ocr = 0
     for page in reader.pages[:MAX_PDF_PAGES]:
-        text, page_hidden = _pdf_page(page)
+        text, page_hidden, page_ocr = _pdf_page(page)
         out.append(text + "\n\n")
         hidden += page_hidden
-    note = f"показаны первые {MAX_PDF_PAGES} страниц из {len(reader.pages)}" if len(reader.pages) > MAX_PDF_PAGES else None
+        ocr += page_ocr
+    notes = [f"показаны первые {MAX_PDF_PAGES} страниц из {len(reader.pages)}"] if len(reader.pages) > MAX_PDF_PAGES else []
+    if ocr:
+        notes.append(
+            f"{ocr} знаков взято из слоя распознавания (OCR) поверх скана: в нём бывают ошибки, "
+            "а совпадение с картинкой не проверяется"
+        )
     text = re.sub(r"\n{3,}", "\n\n", "".join(out)).strip()
     if not text:
-        note = (note + "; " if note else "") + "текстового слоя нет (скан?) — сохрани файл и открой его сам"
-    return Extracted(text, "pdf", hidden, note)
+        notes.append("текстового слоя нет (скан без распознавания?) — сохрани файл и открой его сам")
+    return Extracted(text, "pdf", hidden, "; ".join(notes) or None)
 
 
-def _pdf_page(page: Any) -> tuple[str, int]:
-    """Текст страницы без невидимого: режим 3/7 (слой OCR), белая заливка, < 2 pt, за краем страницы."""
+_TEXT_SHOW = (b"Tj", b"TJ", b"'", b'"')
+_FILL = (b"f", b"F", b"f*", b"B", b"B*", b"b", b"b*")
+_Box = tuple[float, float, float, float]
+
+
+def _luminance(nums: list[float]) -> float | None:
+    """Яркость цвета заливки (0 — чёрный, 1 — белый) по числу компонент: Gray, RGB или CMYK."""
+    if len(nums) == 1:
+        return nums[0]
+    if len(nums) == 3:
+        r, g, b = nums
+    elif len(nums) == 4:
+        c, m, y, k = nums
+        r, g, b = (1 - c) * (1 - k), (1 - m) * (1 - k), (1 - y) * (1 - k)
+    else:
+        return None
+    return 0.299 * r + 0.587 * g + 0.114 * b
+
+
+def _transform(cm: list[float], x: float, y: float) -> tuple[float, float]:
+    return x * cm[0] + y * cm[2] + cm[4], x * cm[1] + y * cm[3] + cm[5]
+
+
+def _bbox(points: list[tuple[float, float]]) -> _Box:
+    xs, ys = [p[0] for p in points], [p[1] for p in points]
+    return min(xs), min(ys), max(xs), max(ys)
+
+
+def _inside(x: float, y: float, boxes: list[_Box], margin: float = 3) -> bool:
+    return any(x0 - margin <= x <= x1 + margin and y0 - margin <= y <= y1 + margin for x0, y0, x1, y1 in boxes)
+
+
+def _pdf_page(page: Any) -> tuple[str, int, int]:
+    """Текст страницы без невидимого. Возвращает текст, число скрытых знаков и знаков из слоя OCR.
+
+    Невидимым считается: текст меньше 2 pt; за краем страницы; белый (кроме лежащего на тёмной
+    заливке или на картинке — шапки таблиц, обложки); режим отрисовки 3/7 (кроме лежащего на
+    картинке, когда картинки закрывают хотя бы половину страницы, — это слой распознавания скана).
+    """
     box = page.mediabox
     width, height = float(box.width), float(box.height)
-    state: dict[str, Any] = {"tr": 0, "white": False}
+    state: dict[str, Any] = {"tr": 0, "fill": 0.0}
     saved: list[dict[str, Any]] = []
-    out: list[str] = []
+    pending: list[str] = []  # вид каждого показанного куска текста, пока pypdf не отдал его в on_text
+    chunks: list[tuple[str, str, float, float]] = []  # текст, вид, x, y
+    path: list[list[tuple[float, float]]] = []
+    dark: list[_Box] = []
+    images: list[_Box] = []
     hidden = 0
+    try:
+        xobjects = page["/Resources"]["/XObject"]
+    except (KeyError, TypeError):
+        xobjects = {}
+
+    def remember(target: list[_Box], area: _Box) -> None:
+        if len(dark) + len(images) < MAX_PDF_SHAPES:
+            target.append(area)
 
     def before(op: bytes, args: list[Any], cm: list[float], tm: list[float]) -> None:
+        nums = [float(a) for a in args if isinstance(a, (int, float))]
         try:
             if op == b"q":
                 saved.append(dict(state))
@@ -216,41 +276,77 @@ def _pdf_page(page: Any) -> tuple[str, int]:
                 state.update(saved.pop())
             elif op == b"Tr" and args:
                 state["tr"] = int(args[0])
-            elif op in (b"g", b"sc", b"scn", b"rg", b"k") and args:
-                nums = [float(a) for a in args if isinstance(a, (int, float))]
-                if len(nums) in (1, 3) and op != b"k":
-                    state["white"] = all(n >= 0.98 for n in nums)
-                elif len(nums) == 4:
-                    state["white"] = all(n <= 0.02 for n in nums)
-        except (TypeError, ValueError):
+            elif op in (b"cs", b"CS"):
+                if op == b"cs":
+                    state["fill"] = 0.0  # смена пространства цветов сбрасывает заливку в чёрный
+            elif op in (b"g", b"sc", b"scn", b"rg", b"k") and nums:
+                if (lum := _luminance(nums)) is not None:
+                    state["fill"] = lum
+            elif op == b"re" and len(nums) == 4:
+                x, y, w, h = nums
+                path.append([_transform(cm, x + dx, y + dy) for dx in (0, w) for dy in (0, h)])
+            elif op == b"m" and len(nums) == 2:
+                path.append([_transform(cm, *nums)])
+            elif op in (b"l", b"c", b"v", b"y") and path and len(nums) >= 2:
+                path[-1].extend(_transform(cm, nums[i], nums[i + 1]) for i in range(0, len(nums) - 1, 2))
+            elif op in _FILL or op in (b"n", b"S", b"s"):
+                if op in _FILL and state["fill"] <= 0.6:
+                    for points in path:
+                        remember(dark, _bbox(points))
+                path.clear()
+            elif op == b"INLINE IMAGE" or (
+                op == b"Do" and args and str(xobjects.get(args[0], {}).get("/Subtype", "")) == "/Image"
+            ):
+                # картинка рисуется в единичный квадрат, растянутый текущей матрицей
+                remember(images, _bbox([_transform(cm, dx, dy) for dx in (0, 1) for dy in (0, 1)]))
+        except (TypeError, ValueError, AttributeError, KeyError):
             pass
+
+    def after(op: bytes, args: list[Any], cm: list[float], tm: list[float]) -> None:
+        # pypdf копит текст и отдаёт его позже, когда состояние уже другое; поэтому вид каждого куска
+        # запоминаем сразу после показа и относим к тексту, который придёт в on_text следующим
+        if op in _TEXT_SHOW:
+            if state["tr"] in (3, 7):
+                pending.append("ocr")
+            else:
+                pending.append("white" if state["fill"] >= 0.97 else "ink")
 
     def on_text(text: str, cm: list[float], tm: list[float], font_dict: Any, font_size: float) -> None:
         nonlocal hidden
+        kinds = pending[:] or ["ink"]
+        pending.clear()
         if not text:
             return
         if not text.strip():
-            out.append(text)
+            chunks.append((text, "ink", 0, 0))
             return
-        x = tm[4] * cm[0] + tm[5] * cm[2] + cm[4]
-        y = tm[4] * cm[1] + tm[5] * cm[3] + cm[5]
+        x, y = _transform(cm, tm[4], tm[5])
         size = abs(font_size) * math.hypot(tm[0], tm[1]) * math.hypot(cm[0], cm[1])
-        invisible = (
-            state["tr"] in (3, 7)
-            or state["white"]
-            or 0 < size < 2
-            or not (-20 <= x <= width + 20 and -20 <= y <= height + 20)
-        )
-        if invisible:
+        if 0 < size < 2 or not (-20 <= x <= width + 20 and -20 <= y <= height + 20):
             hidden += len(text.strip())
-        else:
-            out.append(text)
+            return
+        # кусок может склеить показ в разных режимах — берём самый строгий
+        kind = "ocr" if "ocr" in kinds else "white" if "white" in kinds else "ink"
+        chunks.append((text, kind, x, y))
 
     try:
-        page.extract_text(visitor_operand_before=before, visitor_text=on_text)
+        page.extract_text(visitor_operand_before=before, visitor_operand_after=after, visitor_text=on_text)
     except Exception as e:  # noqa: BLE001 — pypdf на кривых PDF падает чем угодно; страницу пропускаем
-        out.append(f"\n[страница не разобрана: {type(e).__name__}]\n")
-    return "".join(out), hidden
+        chunks.append((f"\n[страница не разобрана: {type(e).__name__}]\n", "ink", 0, 0))
+
+    covered = sum(max(0.0, min(x1, width) - max(x0, 0)) * max(0.0, min(y1, height) - max(y0, 0))
+                  for x0, y0, x1, y1 in images)
+    scan = width > 0 and height > 0 and covered >= 0.5 * width * height
+    out: list[str] = []
+    ocr = 0
+    for text, kind, x, y in chunks:
+        if kind == "ocr" and scan and _inside(x, y, images):
+            ocr += len(text.strip())
+        elif kind == "ocr" or (kind == "white" and not _inside(x, y, dark + images)):
+            hidden += len(text.strip())
+            continue
+        out.append(text)
+    return "".join(out), hidden, ocr
 
 
 # --- Office (OOXML) --------------------------------------------------------------
